@@ -8,7 +8,7 @@ const {loadPageAdapters,WebPageCarrier}=require('./web-adapter');
 let pass=0,fail=0;const rows=[];
 // M10 round2: violations come ONLY from cores' independent invariant
 // monitor (registered cores), never from assertion failures.
-const allCores=[];const cmdResponseMs=[];
+const allCores=[];const pageCores=[];const cmdResponseMs=[];
 const stopActualMs=[],watchdogMs=[],watchdogTotalMs=[],estopStopMs=[],placeErrs=[];
 const actualStopByReason={disconnect:[],watchdog:[],estop:[],stop:[],fault:[]};
 function check(ac,name,cond,detail='',env='node'){rows.push({ac,name,ok:!!cond,detail,env});cond?pass++:fail++;
@@ -477,8 +477,279 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
  check('R2-PAGE','page arm/gripper deadlines independent',
   g&&c.armDeadline===armDl&&c.gripperDeadline>clock.now,
   'armDl='+armDl+' gripDl='+c.gripperDeadline,'page-extracted');}
+
+// ===== Round3 re-review fixes =====
+// R3-1 future-dated telemetry must not extend permit (Node + page)
+{const v=P.validateTelemetry(P.telemetry(1,'s',{x:0,z:0},false,
+  {carrierId:'R',sessionId:'s',at:11000,actualSpeed:0}),{carrierId:'R',sessionId:'s',now:10000});
+ const v2=P.validateTelemetry(P.telemetry(1,'s',{x:0,z:0},false,
+  {carrierId:'R',sessionId:'s',at:11001,actualSpeed:0}),{carrierId:'R',sessionId:'s',now:10000});
+ check('R3-FUTURE','validator permit anchor=min(sample,receive), >1000ms future rejected',
+  v.ok&&v.permitAt===10000&&v.sampleAgeMs===-1000&&!v2.ok);}
+{const r=rig();r.send('Enable');r.advance(10000);
+ const fed=r.core.onTelemetry(tele(r,999,{at:11000}));
+ const anchor=r.core.lastTelemetryAt;const mv=r.send('Move',{throttle:0.8,steer:0});
+ r.advance(501);
+ const freshAfter=r.core.telemetryFresh();const mv2=r.send('Move',{throttle:0.8,steer:0});
+ check('R3-FUTURE','future sample +1000ms: permit expires 500ms after reception, not sample',
+  fed&&anchor===10000&&mv.ok&&!freshAfter&&!mv2.ok&&mv2.code===P.ERR.NO_TELEMETRY&&r.core.cmd.throttle===0,
+  'anchor='+anchor+' now='+r.now);}
+{const r=rig();r.send('Enable');r.advance(10000);
+ const tooFuture=r.core.onTelemetry(tele(r,999,{at:11001}));
+ const sameSeq=r.core.onTelemetry(tele(r,999,{at:10000}));
+ check('R3-FUTURE','future beyond skew rejected, seq not consumed',!tooFuture&&sameSeq);}
+{let now=10000;const core=new ControlCore({now:()=>now});const sim=new SimCarrier('R-02');
+ core.attachWorld(new World());core.attach(sim);core.onTelemetry(sim.telemetry());
+ const send=(a,p={})=>core.dispatchCommand(P.command(a,p,now,1000));
+ send('Enable');const mv=send('Move',{throttle:0.8,steer:0});
+ now=9000;core.tick(now); // clock rollback
+ const mv2=send('Move',{throttle:0.8,steer:0});
+ check('R3-FUTURE','clock rollback: telemetry not fresh, motion stopped+refused',
+  mv.ok&&!core.telemetryFresh()&&core.cmd.throttle===0&&!mv2.ok);}
+{const clock={now:10000};const page=loadPageAdapters(clock);
+ const c=new page.ControlCore(()=>{}),b=new page.SixWheelArmAdapter();
+ c.attachWorld(new page.ManipulationWorld());c.attach(b);
+ const t=b.telemetry();t.at=11000;t.seq=9999;
+ const fed=c.onTelemetry(t);const anchor=c.lastTelemetryAt;
+ c.dispatch(page.Intent.simple('Enable'));
+ const mv=c.dispatch(page.Intent.move(0.8,0));
+ clock.now=10501;c.tick(clock.now);
+ const mv2=c.dispatch(page.Intent.move(0.8,0));
+ check('R3-FUTURE','page future sample: anchor=receive, expires +500ms',
+  fed&&anchor===10000&&mv&&!c.telemetryFresh()&&!mv2&&c.cmd.throttle===0,
+  'anchor='+anchor,'page-extracted');}
+{const clock={now:10000};const page=loadPageAdapters(clock);
+ const c=new page.ControlCore(()=>{}),b=new page.SixWheelArmAdapter();
+ c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.dispatch(page.Intent.simple('Enable'));
+ const mv=c.dispatch(page.Intent.move(0.8,0));
+ clock.now=9000;c.tick(clock.now);
+ const mv2=c.dispatch(page.Intent.move(0.8,0));
+ check('R3-FUTURE','page clock rollback fails closed',
+  mv&&!c.telemetryFresh()&&c.cmd.throttle===0&&!mv2,'','page-extracted');}
+// R3-2 dedup capacity: never evict protected ids; full rejects new (EStop exempt)
+{let now=0;const core=new ControlCore({now:()=>now,seenCapacity:3,seenRetentionMs:60000});
+ const sim=new SimCarrier('R-02');core.attachWorld(new World());core.attach(sim);
+ core.onTelemetry(sim.telemetry());
+ const send=(a,id)=>core.dispatchCommand(P.command(a,{},now,1000,id));
+ send('Enable','e1');send('Stop','a');send('Stop','b');
+ const dup=send('Stop','a');
+ const full=send('Stop','c');const cConsumed=core.seen.has('c');
+ let allFull=true;for(let i=0;i<5;i++)allFull=allFull&&send('Stop','x'+i).code===P.ERR.DEDUP_FULL;
+ const dupAfter=send('Stop','a');
+ const estop=send('EStop','estop1');
+ now=61000;const atBoundary=send('Reset','c'); // retainUntil inclusive: still protected
+ now=61001;core.onTelemetry(sim.telemetry());
+ const reuseC=send('Reset','c');
+ check('R3-DEDUP','full cache: duplicate still rejected, new DEDUP_FULL not consumed, EStop exempt, id reusable after retention',
+  !dup.ok&&dup.code===P.ERR.DUPLICATE&&!full.ok&&full.code===P.ERR.DEDUP_FULL&&!cConsumed&&
+  allFull&&!dupAfter.ok&&dupAfter.code===P.ERR.DUPLICATE&&estop.ok&&atBoundary.code===P.ERR.DEDUP_FULL&&
+  reuseC.ok&&core.state==='OFFLINE',
+  'seen='+core.seen.size);}
+{const clock={now:0};const page=loadPageAdapters(clock);
+ const c=new page.ControlCore(()=>{}),b=new page.SixWheelArmAdapter();
+ c.seenCapacity=3;c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ const mk=(type,id)=>{const i=page.Intent.simple(type);i.id=id;return i;};
+ c.dispatch(mk('Enable','e1'));c.dispatch(mk('Stop','a'));c.dispatch(mk('Stop','b'));
+ const dup=c.dispatch(mk('Stop','a'));
+ const full=c.dispatch(mk('Stop','c'));const reason=c.lastRejection.reason;
+ const estop=c.dispatch(mk('EStop','estop1'));
+ check('R3-DEDUP','page full cache: duplicate rejected, new rejected, EStop exempt',
+  !dup&&!full&&/缓存已满/.test(reason)&&estop&&c.state==='STOPPED'&&c.seen.size===3&&!c.seen.has('c'),
+  reason,'page-extracted');}
+// R3-3 Node/Web consistency: same input sequence, same outcomes
+{const clock={now:0};
+ const ncore=new ControlCore({now:()=>clock.now});allCores.push(ncore);
+ const nsim=new SimCarrier('R-02');ncore.attachWorld(new World());ncore.attach(nsim);
+ const page=loadPageAdapters(clock);
+ const pcore=new page.ControlCore(()=>{});pageCores.push(pcore);
+ const pad=new page.SixWheelArmAdapter();
+ pcore.attachWorld(new page.ManipulationWorld());pcore.attach(pad);
+ const nfeed=()=>ncore.onTelemetry(nsim.telemetry());
+ const pfeed=()=>pcore.feedTelemetry();
+ nfeed();pfeed();
+ let seq=0;const nOut=[],pOut=[];
+ const step=(action,params,pageIntent)=>{
+  clock.now+=10;seq++;
+  nOut.push(ncore.dispatchCommand(P.command(action,params,clock.now,1000,'seq-'+seq)).ok);
+  pageIntent.id='seq-'+seq;pageIntent.issuedAt=clock.now;pageIntent.expiry=clock.now+1000;
+  pOut.push(pcore.dispatch(pageIntent));};
+ step('Enable',{},page.Intent.simple('Enable'));
+ nfeed();pfeed();step('Move',{throttle:0.5,steer:0},page.Intent.move(0.5,0));
+ step('Stop',{},page.Intent.simple('Stop'));
+ nfeed();pfeed();step('SetArmTarget',{target:{reach:2,height:0.45,lateral:0}},
+  page.Intent.armTarget({reach:2,height:0.45,lateral:0}));
+ step('SetArmTarget',{target:{reach:9,height:1,lateral:0}},
+  page.Intent.armTarget({reach:9,height:1,lateral:0}));
+ step('Gripper',{action:'close'},page.Intent.gripper('close'));
+ step('ResetTask',{},page.Intent.simple('ResetTask'));
+ step('ForceResetTask',{confirm:true},page.Intent.forceResetTask());
+ nfeed();pfeed();step('Move',{throttle:0.5,steer:0},page.Intent.move(0.5,0));
+ step('EStop',{},page.Intent.simple('EStop'));
+ step('Enable',{},page.Intent.simple('Enable'));
+ step('Reset',{},page.Intent.simple('Reset'));
+ step('Enable',{},page.Intent.simple('Enable'));
+ ncore.onDisconnect();pcore.onDisconnect();
+ step('Move',{throttle:0.5,steer:0},page.Intent.move(0.5,0));
+ ncore.onReconnect();pcore.onReconnect();
+ step('Move',{throttle:0.5,steer:0},page.Intent.move(0.5,0));
+ nfeed();pfeed();step('Move',{throttle:0.5,steer:0},page.Intent.move(0.5,0));
+ ncore.tick(clock.now);pcore.tick(clock.now);
+ check('R3-CONSIST','same input sequence Node/page outcomes+state identical',
+  JSON.stringify(nOut)===JSON.stringify(pOut)&&ncore.state===pcore.state&&
+  ncore.task.forcedResets===1&&pcore.task.forcedResets===1&&
+  ncore.violations===0&&pcore.violations===0,
+  'node='+JSON.stringify(nOut)+' page='+JSON.stringify(pOut));}
+{const clock={now:10000};
+ const ncore=new ControlCore({now:()=>clock.now});
+ const nsim=new SimCarrier('R-02');ncore.attachWorld(new World());ncore.attach(nsim);
+ ncore.onTelemetry(nsim.telemetry());
+ const page=loadPageAdapters(clock);
+ const pcore=new page.ControlCore(()=>{});const pad=new page.SixWheelArmAdapter();
+ pcore.attachWorld(new page.ManipulationWorld());pcore.attach(pad);pcore.feedTelemetry();
+ const base=()=>({kind:'Telemetry',version:3,seq:100,state:'s',pos:{x:0,z:0,heading:0},
+  holding:false,carrierId:'R-02',sessionId:'sess-1',at:10000,actualSpeed:0,
+  targetSpeed:0,gripper:0,armActual:{reach:1.2,height:2.3,lateral:0}});
+ const muts=[t=>t.state='',t=>t.pos.x=NaN,t=>t.holding='yes',t=>t.actualSpeed=Infinity,
+  t=>t.targetSpeed=99,t=>t.gripper=2,t=>t.armActual.reach=NaN,
+  t=>t.at=11001,t=>t.at=9499,t=>t.pos.z=99999];
+ const nRes=muts.map(m=>{const t=base();m(t);return ncore.onTelemetry(t);});
+ const pRes=muts.map(m=>{const t=base();m(t);return pcore.onTelemetry(t);});
+ const nValid=ncore.onTelemetry(base()),pValid=pcore.onTelemetry(base());
+ check('R3-CONSIST','invalid telemetry field validation Node/page identical, seq not consumed',
+  nRes.every(x=>x===false)&&pRes.every(x=>x===false)&&nValid&&pValid,
+  'node='+JSON.stringify(nRes)+' page='+JSON.stringify(pRes));}
+{const clock={now:0};const page=loadPageAdapters(clock);
+ const c=new page.ControlCore(()=>{});pageCores.push(c);
+ const b=new page.SixWheelArmAdapter(),w=new page.ManipulationWorld();
+ c.attachWorld(w);c.attach(b);c.feedTelemetry();c.dispatch(page.Intent.simple('Enable'));
+ b.holding=true;w.cube.held=true;
+ const rt=c.dispatch(page.Intent.simple('ResetTask'));
+ const forced=c.dispatch(page.Intent.forceResetTask());
+ check('R3-CONSIST','page ForceResetTask: holding ResetTask refused, explicit force resets',
+  !rt&&forced&&!b.holding&&!w.cube.held&&c.task.forcedResets===1,'','page-extracted');}
+// R3-4 stop history anti-overwrite + feedback confirmation basis
+{const r=rig();r.send('Enable');
+ for(let i=0;i<10;i++){r.send('Move',{throttle:0.8,steer:0});r.step();}
+ r.send('Stop');r.stepUntilStopped();
+ const first=r.core.stopRecord;const firstMs=first.actualStopMs;
+ const firstFeedback=first.feedbackStopMs;
+ for(let i=0;i<10;i++){r.send('Move',{throttle:0.8,steer:0});r.step();}
+ r.send('Stop');r.stepUntilStopped();
+ check('R3-STOP','stop history preserved across stops, feedback confirmed by telemetry',
+  r.core.stopHistory.length>=2&&r.core.stopHistory.includes(first)&&
+  first.actualStopMs===firstMs&&firstMs>0&&firstFeedback!==null&&
+  r.core.stopRecord!==first&&r.core.stopRecord.reason==='stop',
+  'hist='+r.core.stopHistory.length+' firstMs='+firstMs+' feedbackMs='+firstFeedback);}
+{const r=rig();r.send('Enable');
+ for(let i=0;i<10;i++){r.send('Move',{throttle:0.8,steer:0});r.step();}
+ r.send('SetArmTarget',{target:{reach:2.3,height:1.2,lateral:0}});
+ r.send('Stop');const first=r.core.stopRecord;
+ r.send('EStop');
+ check('R3-STOP','incomplete stop superseded not overwritten',
+  r.core.stopHistory.includes(first)&&first.reason==='stop'&&
+  first.supersededBy==='estop'&&r.core.stopRecord.reason==='estop'&&
+  r.core.stopHistory.length>=2);}
+{const r=rig();r.send('Enable');r.send('SetArmTarget',{target:{reach:2.3,height:0.45,lateral:0}});
+ r.steps(3);r.send('Stop');const rec=r.core.stopRecord;
+ const basisBefore=rec.actuatorStopBasis,fbBefore=rec.feedbackConfirmedAt;
+ r.feed();
+ check('R3-STOP','simulated instant freeze labelled, telemetry feedback separate',
+  basisBefore==='simulated-instant-freeze'&&fbBefore===null&&
+  rec.feedbackConfirmedAt!==null&&rec.feedbackStopMs===0&&
+  /telemetry-confirmed/.test(rec.actuatorStopBasis),
+  'basis='+rec.actuatorStopBasis);}
+{const clock={now:0};const page=loadPageAdapters(clock);
+ const c=new page.ControlCore(()=>{});pageCores.push(c);
+ const b=new page.SixWheelArmAdapter();
+ c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.dispatch(page.Intent.simple('Enable'));
+ c.dispatch(page.Intent.armTarget({reach:2.3,height:0.45,lateral:0}));
+ for(let i=0;i<10;i++){b.step(0.016,[]);clock.now+=16;c.feedTelemetry();}
+ c.dispatch(page.Intent.simple('Stop'));
+ const rec=c.stopRecord;const basisBefore=rec.actuatorStopBasis,fbBefore=rec.feedbackConfirmedAt;
+ clock.now+=16;b.step(0.016,[]);c.feedTelemetry();
+ check('R3-STOP','page stop record: simulated freeze vs telemetry feedback + history',
+  basisBefore==='simulated-instant-freeze'&&fbBefore===null&&
+  rec.feedbackConfirmedAt!==null&&c.stopHistory.includes(rec),
+  'basis='+rec.actuatorStopBasis,'page-extracted');}
+// R3-5 invariant monitor categories (tamper standalone cores)
+{let now=0;const core=new ControlCore({now:()=>now});const sim=new SimCarrier('R-02');
+ core.attachWorld(new World());core.attach(sim);core.onTelemetry(sim.telemetry());
+ core.dispatchCommand(P.command('Enable',{},now,1000));
+ core.lastTelemetryAt=now+1000;
+ const first=core.checkInvariants(now);const again=core.checkInvariants(now);
+ core.lastTelemetryAt=now;core.checkInvariants(now);
+ core.lastTelemetryAt=now+1000;const rebreach=core.checkInvariants(now);
+ check('R3-INVARIANT','telemetry permit anomaly counted once per episode',
+  first===1&&again===0&&rebreach===1&&core.violations===2&&
+  core.invariantBreachLog[0].breach==='telemetry-permit-future-anchor');}
+{let now=0;const core=new ControlCore({now:()=>now});const sim=new SimCarrier('R-02');
+ core.attachWorld(new World());core.attach(sim);core.onTelemetry(sim.telemetry());
+ core.dispatchCommand(P.command('Enable',{},now,1000,'e1'));
+ const stop=P.command('Stop',{},now,1000,'s1');
+ core.dispatchCommand(stop);core.seen.delete('s1'); // simulate dedup bypass bug
+ core.dispatchCommand(stop);
+ const n=core.checkInvariants(now);
+ check('R3-INVARIANT','duplicate execution detected by monitor',
+  n>=1&&core.lastInvariantBreaches.some(b=>b.startsWith('duplicate-execution')),
+  JSON.stringify(core.lastInvariantBreaches));}
+{let now=0;const core=new ControlCore({now:()=>now});const sim=new SimCarrier('R-02');
+ core.attachWorld(new World());core.attach(sim);core.onTelemetry(sim.telemetry());
+ core.dispatchCommand(P.command('Enable',{},now,1000));
+ sim.armActual.reach=99;
+ const n=core.checkInvariants(now);
+ check('R3-INVARIANT','actuator out-of-bounds detected',
+  n>=1&&core.lastInvariantBreaches.includes('actuator-out-of-bounds:armActual'),
+  JSON.stringify(core.lastInvariantBreaches));}
+{let now=0;const core=new ControlCore({now:()=>now});const sim=new SimCarrier('R-02');
+ core.attachWorld(new World());core.attach(sim);core.onTelemetry(sim.telemetry());
+ core.dispatchCommand(P.command('Enable',{},now,1000));
+ core.dispatchCommand(P.command('SetArmTarget',{target:{reach:2.3,height:0.45,lateral:0}},now,1000));
+ core.armDeadline=now-1000;
+ const n=core.checkInvariants(now);
+ check('R3-INVARIANT','actuator deadline overdue detected',
+  n>=1&&core.lastInvariantBreaches.includes('actuator-overdue:arm'),
+  JSON.stringify(core.lastInvariantBreaches));}
+{let now=0;const core=new ControlCore({now:()=>now});const sim=new SimCarrier('R-02');
+ const world=new World();core.attachWorld(world);core.attach(sim);core.onTelemetry(sim.telemetry());
+ sim.holding=true; // world cube not held
+ const n=core.checkInvariants(now);
+ check('R3-INVARIANT','holding/world inconsistency detected',
+  n>=1&&core.lastInvariantBreaches.includes('holding-world-mismatch'),
+  JSON.stringify(core.lastInvariantBreaches));}
+{const clock={now:0};const page=loadPageAdapters(clock);
+ const c=new page.ControlCore(()=>{});const b=new page.SixWheelArmAdapter();
+ const w=new page.ManipulationWorld();
+ c.attachWorld(w);c.attach(b);c.feedTelemetry();c.dispatch(page.Intent.simple('Enable'));
+ b.holding=true;b.armActual.reach=99;
+ const n=c.checkInvariants(clock.now);
+ check('R3-INVARIANT','page invariant monitor: holding mismatch + actuator OOB',
+  n>=2&&c.violations>=2&&c.lastInvariantBreaches.includes('holding-world-mismatch')&&
+  c.lastInvariantBreaches.includes('actuator-out-of-bounds:armActual'),
+  JSON.stringify(c.lastInvariantBreaches),'page-extracted');}
+
+
+{const clock={now:10000};const page=loadPageAdapters(clock);
+ const c=new page.ControlCore(()=>{}),b=new page.SixWheelArmAdapter();
+ c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.dispatch(page.Intent.simple('Enable'));
+ const mv=page.Intent.move(0.8,0);mv.issuedAt=11000;mv.expiry=11300;
+ const ok=c.dispatch(mv);
+ check('R3-FUTURE','page future issuedAt does not extend move timeout anchor',
+  ok&&c.lastMoveAt===10000,'lastMoveAt='+c.lastMoveAt,'page-extracted');}
+{const r=rig();r.send('Enable');r.send('SetArmTarget',{target:{reach:2.3,height:0.45,lateral:0}});
+ r.steps(3);r.advance(100);r.send('Stop');const rec=r.core.stopRecord;
+ const preSample=r.core.onTelemetry(tele(r,9998,{at:r.now-50,
+  armActual:{...r.sim.armTarget},gripper:r.sim.gripperTarget}));
+ const fbAfterPre=rec.feedbackConfirmedAt;
+ r.core.onTelemetry(tele(r,9999,{at:r.now,
+  armActual:{...r.sim.armTarget},gripper:r.sim.gripperTarget}));
+ check('R3-STOP','pre-request sample does not confirm stop feedback, post-request does',
+  preSample&&fbAfterPre===null&&rec.feedbackConfirmedAt!==null);}
+
 // ===== M10 metrics integrity =====
-const invariantViolations=allCores.reduce((a,c)=>a+c.violations,0);
+const invariantViolations=allCores.concat(pageCores).reduce((a,c)=>a+c.violations,0);
 const avg=a=>a.length?a.reduce((x,y)=>x+y,0)/a.length:0;
 const byEnv={};for(const r of rows){byEnv[r.env]=byEnv[r.env]||{pass:0,fail:0};r.ok?byEnv[r.env].pass++:byEnv[r.env].fail++;}
 const metrics={pass,fail,invariantViolations,byEnv,
@@ -497,7 +768,7 @@ check('M10','cmd response measured (not hardcoded 0), watchdog request != actual
  cmdResponseMs.length>100&&metrics.cmdResponseMs.max>0&&metrics.watchdogActualStopTotalMs.max>metrics.watchdogRequestMs.max,
  JSON.stringify(metrics.cmdResponseMs));
 check('M10','invariant violations (monitor only) zero across registered cores',
- invariantViolations===0,'invariantViolations='+invariantViolations+' cores='+allCores.length);
+ invariantViolations===0,'invariantViolations='+invariantViolations+' cores='+(allCores.length+pageCores.length));
 metrics.pass=pass;metrics.fail=fail;metrics.invariantViolations=invariantViolations;
 metrics.byEnv={};for(const r of rows){metrics.byEnv[r.env]=metrics.byEnv[r.env]||{pass:0,fail:0};r.ok?metrics.byEnv[r.env].pass++:metrics.byEnv[r.env].fail++;}
 console.log(JSON.stringify(metrics,null,1));

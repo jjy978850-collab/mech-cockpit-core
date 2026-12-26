@@ -65,3 +65,46 @@ Invariant violations (core monitor only, registered cores): 0.
 Anomalies retained: first R2 run 3 fails — page _requireTelemetry returned
 reject()'s false so gate did not block (real bug, fixed); 2 test assertion
 bugs (cmd checked after re-accept, gripper freeze target = actual not 0).
+
+## Round3 re-review fixes
+Pass: 170 / Fail: 0 (original 147 retained; +23 R3 checks).
+By environment: node 159 pass, page-extracted 11 pass (index.html inline
+core extracted via tests/web-adapter.js; NOT a real-browser run).
+Invariant violations (monitor only, registered Node+page cores): 0.
+- R3 future telemetry: permit anchor = min(sample, receive); sample
+  >1000ms ahead rejected (seq not consumed); boundary +1000 accepted but
+  permit expires 500ms after reception; clock rollback fails closed
+  (Node + page). Page Move lastMoveAt anchored to receive time, future
+  issuedAt does not extend move timeout.
+- R3 dedup capacity: duplicate check before capacity handling; ids inside
+  retention never evicted; cache full rejects new commands with
+  DEDUP_FULL (1013), id not consumed, reusable after retention
+  (retainUntil inclusive boundary tested); EStop sole exception
+  (accepted, not stored; replay rests on latch state machine).
+  Node + page (page seenCapacity/seenRetentionMs fields).
+- R3 Node/Web consistency: page inline core completed with
+  ForceResetTask (confirm:true, forcedResets), connected/disconnect/
+  reconnect gate, stop history + feedback confirmation, independent
+  invariant monitor, full telemetry field validation. Same-input-sequence
+  test: 17-step sequence outcomes/state identical Node vs page;
+  invalid-telemetry mutations (10) identical accept/reject, seq intact.
+- R3 stop records: append-only bounded history (64), incomplete record
+  superseded (marked, preserved) not overwritten. Actuator criterion:
+  target-actual <=0.02; simulated instant freeze labelled
+  'simulated-instant-freeze', distinct from telemetry feedback
+  confirmation (post-request sample, seq greater, sampled at/after
+  request, chassis+actuators stopped) recorded as
+  feedbackConfirmedAt/feedbackStopMs/feedbackConfirmedSeq.
+  Pre-request sample does not confirm.
+- R3 invariant monitor expanded (Node + page, episode counting):
+  live cmd while latched/disconnected/not-operable; telemetry permit
+  anomaly (future anchor, stale sample accepted, session mismatch);
+  duplicate execution (executedIds); actuator out-of-bounds
+  (armActual/armTarget/gripper/gripperTarget/speed) and deadline
+  overdue beyond 250ms grace; holding/world mismatch + holding-falling.
+  Tamper tests per category; breach log retained (bounded 64).
+Anomalies retained: first R3 run 1 fail (dedup retention boundary
+expectation: retainUntil is inclusive, test corrected to assert it);
+invariant first run 3 false positives (holding with gripperTarget<0.5
+after freeze is legitimate; that sub-check removed, documented in code);
+stop-feedback test seq design bug (manual high seq blocked later feed).

@@ -11,12 +11,18 @@
 //   sample received late never refreshes the motion permit.
 // - Arm and gripper goals have INDEPENDENT deadlines; one never overwrites
 //   the other.
-// - Stop record splits request / target-zero / chassis-actual-stop /
-//   actuator-actual-stop / all-actual-stop, per stop reason.
+// - Stop records form a bounded history (never overwritten); each splits
+//   request / target-zero / chassis-actual / actuator-actual / all-actual,
+//   and separately records post-request TELEMETRY feedback confirmation.
+//   Simulated instant freeze (target:=actual in the same tick) is labelled
+//   as such and is not claimed as real feedback.
+// - Future-dated telemetry never extends the permit (anchor=min(sample,
+//   receive)); clock rollback fails closed. Dedup cache full rejects new
+//   non-EStop commands instead of evicting ids inside their retention.
 const {ERR,command,fault,event,validateCommand,validateTelemetry}=require('./protocol');
 const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 const TELEMETRY_FRESH_MS=500, MOVE_TIMEOUT_MS=300, STOPPED_EPS=0.05;
-const SEEN_CAPACITY=4096, SEEN_RETENTION_MS=60000;
+const SEEN_CAPACITY=4096, SEEN_RETENTION_MS=60000, STOP_HISTORY_MAX=64, DEADLINE_GRACE_MS=250;
 class World{constructor(){this.cubeStart={x:0,z:3};this.workZone={x:0,z:3,r:4.6};this.dropZone={x:0,z:-7,r:1.7};this.reset();}
  reset(){this.cube={x:0,y:0.3,z:3,held:false,falling:false};}}
 class ControlCore{
@@ -28,12 +34,17 @@ class ControlCore{
   this.seenRetentionMs=opts.seenRetentionMs??SEEN_RETENTION_MS;
   this.connected=true;this.violations=0;this.sessionCounter=0;this.sessionId=null;
   this.lastSeq=-1;this.lastTelemetryAt=null;this.lastTelemetryReceivedAt=null;this.lastTelemetry=null;
-  this.armDeadline=0;this.gripperDeadline=0;this.stopRecord=null;this._initialized=false;this.resetTask();}
+  this.armDeadline=0;this.gripperDeadline=0;this.stopRecord=null;this.stopHistory=[];
+  this.executedIds=new Map(); // id -> {count,action,retainUntil} (invariant monitor)
+  this._invariantActive=new Set();this.lastInvariantBreaches=[];this.invariantBreachLog=[];
+  this.lastTelemetrySampleAgeMs=null;
+  this._initialized=false;this.resetTask();}
  resetTask(){this.task={complete:false,startedAt:0,finishedMs:0,graspAttempts:0,emptyGrasps:0,farRejects:0,releases:0,forcedResets:0,lastPlacement:null};}
  attachWorld(w){this.world=w;}
  _newSession(a){this.sessionId='sess-'+(++this.sessionCounter);
   if(a){a.sessionId=this.sessionId;a.nowFn=this.now;}
-  this.lastSeq=-1;this.lastTelemetryAt=null;this.lastTelemetryReceivedAt=null;this.lastTelemetry=null;}
+  this.lastSeq=-1;this.lastTelemetryAt=null;this.lastTelemetryReceivedAt=null;this.lastTelemetry=null;
+  this.lastTelemetrySampleAgeMs=null;}
  // M01: attach is first-init only. Once initialized it is a carrier switch and
  // goes through switchTo rules; it NEVER clears estop/fault latches.
  attach(a){const cmd=command('Attach',{},this.now());
@@ -48,7 +59,13 @@ class ControlCore{
   return this.ok(cmd,'attached '+a.id+' state='+this.state);}
  canOperate(){return this.state==='READY'||this.state==='ACTIVE';}
  targetSpeed(){return this.canOperate()?this.cmd.throttle*(this.adapter?this.adapter.capabilities.maxSpeed:0):0;}
- telemetryFresh(now=this.now()){return this.lastTelemetryAt!==null&&now-this.lastTelemetryAt<=TELEMETRY_FRESH_MS;}
+ // Age must be within [0,500]: future anchor / clock rollback = not fresh.
+ telemetryFresh(now=this.now()){if(this.lastTelemetryAt===null)return false;
+  const age=now-this.lastTelemetryAt;return age>=0&&age<=TELEMETRY_FRESH_MS;}
+ _adapterSpeed(){const a=this.adapter;if(!a)return 0;
+  if(typeof a.actualSpeed==='number')return a.actualSpeed;
+  if(typeof a.speed==='number')return a.speed;
+  return a.telemetry().actualSpeed;}
  armOnlyPending(){const a=this.adapter;if(!a||!a.armActual||!a.armTarget)return false;
   return['reach','height','lateral'].some(k=>Math.abs(a.armTarget[k]-a.armActual[k])>0.02);}
  gripperPending(){const a=this.adapter;if(!a||a.gripper===undefined)return false;
@@ -64,45 +81,87 @@ class ControlCore{
   if(typeof a.freezeActuators==='function')a.freezeActuators();
   else{this.freezeArm();this.freezeGripper();}
   this.armDeadline=0;this.gripperDeadline=0;}
- // M07 round2: request, target-zero, chassis actual, actuator actual and
- // all-actual are separate fields. Pure arm/gripper motion also records.
+ // M07/R3: stop history is append-only (bounded); a new stop supersedes an
+ // incomplete earlier record instead of overwriting it. Actuator criterion:
+ // pending = arm/gripper target-actual >0.02. Freeze in simulation sets
+ // target:=actual instantly -> basis 'simulated-instant-freeze'. Real
+ // confirmation requires a post-request telemetry sample (seq greater than
+ // at request) reporting chassis speed <=eps and arm/gripper actual within
+ // eps of target; that is recorded separately as feedback confirmation.
  _beginStop(reason){const a=this.adapter;const now=this.now();
-  const speed=a?Math.abs(a.telemetry().actualSpeed):0;
+  const speed=a?Math.abs(this._adapterSpeed()):0;
   const chassisStopped=speed<=STOPPED_EPS, actPending=this.armPending();
-  this.stopRecord={reason,requestedAt:now,targetZeroAt:null,
+  for(const r of this.stopHistory)
+   if(r.actualStoppedAt===null&&r.supersededAt===null){r.supersededAt=now;r.supersededBy=reason;}
+  const rec={reason,requestedAt:now,targetZeroAt:null,
    initialSpeed:speed,initialArmPending:this.armOnlyPending(),
    initialGripperPending:this.gripperPending(),
    chassisActualStoppedAt:chassisStopped?now:null,
    chassisActualStopMs:chassisStopped?0:null,
+   chassisStopBasis:chassisStopped?'already-stopped':'pending',
    actuatorsActualStoppedAt:actPending?null:now,
    actuatorsActualStopMs:actPending?null:0,
-   actualStoppedAt:null,actualStopMs:null};
+   actuatorStopBasis:actPending?'pending':'already-stopped',
+   actualStoppedAt:null,actualStopMs:null,
+   telemetrySeqAtRequest:this.lastSeq,
+   feedbackConfirmedAt:null,feedbackStopMs:null,feedbackConfirmedSeq:null,
+   supersededAt:null,supersededBy:null};
+  this.stopHistory.push(rec);
+  while(this.stopHistory.length>STOP_HISTORY_MAX)this.stopHistory.shift();
+  this.stopRecord=rec;
   this._checkActualStop(now);}
  _zero(reason){const wasMoving=!!(this.cmd.throttle||this.cmd.steer)
    ||(this.adapter&&Math.abs(this.adapter.telemetry().actualSpeed)>STOPPED_EPS)
    ||this.armPending();
   if(reason&&wasMoving)this._beginStop(reason);
   this.cmd={throttle:0,steer:0};if(this.adapter)this.adapter.apply(this.cmd);
-  if(reason&&wasMoving&&this.stopRecord&&this.stopRecord.reason===reason)
+  if(reason&&wasMoving&&this.stopRecord&&this.stopRecord.reason===reason&&
+     this.stopRecord.supersededAt===null)
    this.stopRecord.targetZeroAt=this.now();}
  _stopAll(reason){this._zero(reason);this.freezeActuators();this._checkActualStop(this.now());}
- _checkActualStop(now){const r=this.stopRecord,a=this.adapter;if(!r)return;
-  if(r.chassisActualStoppedAt===null&&a&&Math.abs(a.telemetry().actualSpeed)<=STOPPED_EPS){
-   r.chassisActualStoppedAt=now;r.chassisActualStopMs=now-r.requestedAt;}
-  if(r.actuatorsActualStoppedAt===null&&!this.armPending()){
-   r.actuatorsActualStoppedAt=now;r.actuatorsActualStopMs=now-r.requestedAt;}
-  if(r.actualStoppedAt===null&&r.chassisActualStoppedAt!==null&&r.actuatorsActualStoppedAt!==null){
-   r.actualStoppedAt=Math.max(r.chassisActualStoppedAt,r.actuatorsActualStoppedAt);
-   r.actualStopMs=r.actualStoppedAt-r.requestedAt;}}
+ _checkActualStop(now,sample=null){const a=this.adapter;
+  for(const r of this.stopHistory){
+   if(r.supersededAt!==null&&r.actualStoppedAt!==null)continue;
+   if(r.chassisActualStoppedAt===null&&a&&Math.abs(this._adapterSpeed())<=STOPPED_EPS){
+    r.chassisActualStoppedAt=now;r.chassisActualStopMs=now-r.requestedAt;
+    r.chassisStopBasis='simulated-actual-speed';}
+   if(r.actuatorsActualStoppedAt===null&&!this.armPending()){
+    r.actuatorsActualStoppedAt=now;r.actuatorsActualStopMs=now-r.requestedAt;
+    // No post-request telemetry yet: this is the simulator freeze, not
+    // measured feedback. Label it honestly.
+    r.actuatorStopBasis=(sample&&sample.seq>r.telemetrySeqAtRequest&&sample.at>=r.requestedAt)
+     ?'telemetry-feedback':'simulated-instant-freeze';}
+   if(r.actualStoppedAt===null&&r.chassisActualStoppedAt!==null&&r.actuatorsActualStoppedAt!==null){
+    r.actualStoppedAt=Math.max(r.chassisActualStoppedAt,r.actuatorsActualStoppedAt);
+    r.actualStopMs=r.actualStoppedAt-r.requestedAt;}
+   // Feedback confirmation: only a telemetry sample received after the
+   // request, reporting stopped chassis + actuators at target.
+   if(sample&&r.feedbackConfirmedAt===null&&r.supersededAt===null&&
+      sample.seq>r.telemetrySeqAtRequest&&sample.at>=r.requestedAt&&
+      Math.abs(sample.actualSpeed)<=STOPPED_EPS){
+    const armOk=!r.initialArmPending||
+     (sample.armActual&&a&&a.armTarget&&['reach','height','lateral']
+       .every(k=>Math.abs(sample.armActual[k]-a.armTarget[k])<=0.02));
+    const gripVal=sample.gripper??sample.grip;
+    const gripOk=!r.initialGripperPending||
+     (typeof gripVal==='number'&&a&&Math.abs(gripVal-(a.gripperTarget??0))<=0.02);
+    if(armOk&&gripOk){r.feedbackConfirmedAt=now;r.feedbackStopMs=now-r.requestedAt;
+     r.feedbackConfirmedSeq=sample.seq;
+     if(r.actuatorStopBasis==='simulated-instant-freeze')
+      r.actuatorStopBasis='simulated-instant-freeze+telemetry-confirmed';}}
+  }}
  reject(cmd,code,reason){this.lastRejection={type:(cmd&&(cmd.action||cmd.type))||'?',code,reason,at:this.now()};
   this.onEvent(event('rejected',cmd&&cmd.id,reason));return{ok:false,code,reason};}
  ok(cmd,detail){this.onEvent(event('accepted',cmd&&cmd.id,detail));return{ok:true,code:0,detail};}
  // Protocol entry: M06 validate -> expiry -> dedup -> disconnect gate.
- // Invalid/expired messages never mutate state and do NOT consume the id,
- // so the same id may be retried fresh. Seen ids expire after retention
- // and are capacity-bounded (oldest evicted first).
+ // Invalid/expired messages never mutate state and do NOT consume the id.
+ // R3 dedup capacity: duplicate check BEFORE any capacity handling; ids
+ // inside retention are NEVER evicted to make room. Cache full (after
+ // pruning expired ids) rejects new commands with DEDUP_FULL and does not
+ // consume the id; EStop is the sole exception (accepted, not stored, so
+ // replay protection for it rests on the latch state machine).
  _pruneSeen(now){for(const[id,until]of this.seen)if(until<now)this.seen.delete(id);
-  while(this.seen.size>=this.seenCapacity)this.seen.delete(this.seen.keys().next().value);}
+  for(const[id,e]of this.executedIds)if(e.retainUntil<now)this.executedIds.delete(id);}
  dispatchCommand(cmd){
   const now=this.now();
   const v=validateCommand(cmd,now);
@@ -110,9 +169,17 @@ class ControlCore{
   if(now>cmd.expiry&&cmd.action!=='EStop')return this.reject(cmd,ERR.EXPIRED,'expired command');
   this._pruneSeen(now);
   if(this.seen.has(cmd.id))return this.reject(cmd,ERR.DUPLICATE,'duplicate command id');
-  this.seen.set(cmd.id,Math.max(cmd.expiry,now)+this.seenRetentionMs);
+  const retainUntil=Math.max(cmd.expiry,now)+this.seenRetentionMs;
+  if(this.seen.size>=this.seenCapacity){
+   if(cmd.action!=='EStop')
+    return this.reject(cmd,ERR.DEDUP_FULL,
+     'dedup cache full ('+this.seenCapacity+'), new command rejected; protected ids not evicted');
+  }else this.seen.set(cmd.id,retainUntil);
   if(!this.connected&&!['EStop','Reset'].includes(cmd.action))return this.reject(cmd,ERR.DISCONNECTED,'disconnected');
-  return this._dispatch(cmd.action,cmd.params,cmd);
+  const res=this._dispatch(cmd.action,cmd.params,cmd);
+  if(res.ok){const e=this.executedIds.get(cmd.id);
+   if(e)e.count++;else this.executedIds.set(cmd.id,{count:1,action:cmd.action,retainUntil});}
+  return res;
  }
  // Legacy intent entry (Web page compatibility)
  dispatch(intent){if(!intent||!intent.type)return false;
@@ -270,21 +337,71 @@ class ControlCore{
   const v=validateTelemetry(t,{carrierId:this.adapter.id,sessionId:this.sessionId,now:this.now()});
   if(!v.ok)return false;
   if(t.seq<=this.lastSeq)return false;
-  // Freshness anchored to SAMPLE time t.at (validated age<=500ms), not to
-  // reception; receivedAt kept only for diagnostics.
-  this.lastSeq=t.seq;this.lastTelemetryAt=t.at;this.lastTelemetryReceivedAt=this.now();this.lastTelemetry=t;
-  this._checkActualStop(this.now());return true;}
- // Independent invariant monitor (M10 round2): counts safety invariant
- // breaches, separate from any test assertion failure.
- checkInvariants(){let bad=0;
-  if((this.estop||this.fault||!this.connected)&&(this.cmd.throttle||this.cmd.steer))bad++;
-  if(!this.canOperate()&&(this.cmd.throttle||this.cmd.steer))bad++;
-  // Note: live cmd + aging telemetry is the watchdog's normal input,
-  // not a violation; violation = live cmd while latched/disconnected.
-  if(bad){this.violations+=bad;this._stopAll('invariant');}
-  return bad;}
+  // R3: permit anchor = min(sample, receive): a future-dated sample gains
+  // no extra permit time. Sample age kept for invariant monitoring.
+  const receivedAt=this.now();
+  this.lastSeq=t.seq;this.lastTelemetryAt=v.permitAt;
+  this.lastTelemetryReceivedAt=receivedAt;this.lastTelemetry=t;
+  this.lastTelemetrySampleAgeMs=v.sampleAgeMs;
+  this._checkActualStop(receivedAt,t);return true;}
+ // Independent invariant monitor (M10/R3): counts safety invariant breach
+ // EPISODES (a persisting breach counts once until it clears), separate
+ // from test assertion failures. Categories: live cmd while latched /
+ // disconnected / not operable; telemetry permit anomaly (future anchor,
+ // stale sample accepted, session mismatch); duplicate execution;
+ // actuator out-of-bounds or deadline overdue beyond grace; holding vs
+ // world inconsistency.
+ checkInvariants(now=this.now()){const a=this.adapter;const breaches=[];
+  const liveCmd=!!(this.cmd.throttle||this.cmd.steer);
+  if(liveCmd&&(this.estop||this.fault||!this.connected||!this.canOperate()))
+   breaches.push('live-cmd-while-latched');
+  if(this.lastTelemetryAt!==null&&this.lastTelemetryAt>now)
+   breaches.push('telemetry-permit-future-anchor');
+  if(this.lastTelemetrySampleAgeMs!==null&&
+     (this.lastTelemetrySampleAgeMs>TELEMETRY_FRESH_MS||this.lastTelemetrySampleAgeMs<-1000))
+   breaches.push('telemetry-permit-stale-sample-accepted');
+  if(this.lastTelemetry&&a&&(this.lastTelemetry.carrierId!==a.id||
+     this.lastTelemetry.sessionId!==this.sessionId))
+   breaches.push('telemetry-permit-session-mismatch');
+  for(const[id,e]of this.executedIds)if(e.count>1){breaches.push('duplicate-execution:'+id);break;}
+  if(a&&a.capabilities){
+   const ws=a.capabilities.workspace;
+   if(ws&&a.armActual&&['reach','height','lateral'].some(k=>
+      a.armActual[k]<ws[k][0]-0.02||a.armActual[k]>ws[k][1]+0.02))
+    breaches.push('actuator-out-of-bounds:armActual');
+   if(ws&&a.armTarget&&['reach','height','lateral'].some(k=>
+      a.armTarget[k]<ws[k][0]-0.02||a.armTarget[k]>ws[k][1]+0.02))
+    breaches.push('actuator-out-of-bounds:armTarget');
+   if(a.gripper!==undefined&&(a.gripper<-0.02||a.gripper>1.02))
+    breaches.push('actuator-out-of-bounds:gripper');
+   if(a.gripperTarget!==undefined&&(a.gripperTarget<-0.02||a.gripperTarget>1.02))
+    breaches.push('actuator-out-of-bounds:gripperTarget');
+   if(Math.abs(this._adapterSpeed())>a.capabilities.maxSpeed+0.05)
+    breaches.push('actuator-out-of-bounds:speed');
+  }
+  if(this.armDeadline&&now>this.armDeadline+DEADLINE_GRACE_MS&&this.armOnlyPending())
+   breaches.push('actuator-overdue:arm');
+  if(this.gripperDeadline&&now>this.gripperDeadline+DEADLINE_GRACE_MS&&this.gripperPending())
+   breaches.push('actuator-overdue:gripper');
+  if(a&&this.world){
+   if(!!a.holding!==!!this.world.cube.held)breaches.push('holding-world-mismatch');
+   if(a.holding&&this.world.cube.falling)breaches.push('holding-world-falling');
+   // Note: holding with gripperTarget<0.5 is legitimate after a freeze
+   // (target:=actual mid-close, holding preserved), so not a breach.
+  }
+  let fresh=0;
+  for(const b of breaches)if(!this._invariantActive.has(b)){fresh++;this._invariantActive.add(b);
+   this.invariantBreachLog.push({breach:b,at:now});
+   while(this.invariantBreachLog.length>64)this.invariantBreachLog.shift();}
+  for(const b of[...this._invariantActive])if(!breaches.includes(b))this._invariantActive.delete(b);
+  this.lastInvariantBreaches=breaches;
+  if(fresh){this.violations+=fresh;
+   if(liveCmd||breaches.some(b=>b.startsWith('telemetry-permit')||
+      b.startsWith('actuator-')||b.startsWith('duplicate')))
+    this._stopAll('invariant');}
+  return fresh;}
  tick(now=this.now()){
-  this.checkInvariants();
+  this.checkInvariants(now);
   if(!this.canOperate()&&(this.cmd.throttle||this.cmd.steer))this._zero('not-operable');
   // Move-command timeout: chassis input stale -> stop chassis.
   if(this.canOperate()&&(this.cmd.throttle||this.cmd.steer)&&now-this.lastMoveAt>MOVE_TIMEOUT_MS){
@@ -311,7 +428,9 @@ class ControlCore{
    telemetryFresh:this.telemetryFresh(),lastTelemetryAt:this.lastTelemetryAt,
    lastTelemetryReceivedAt:this.lastTelemetryReceivedAt,
    armDeadline:this.armDeadline,gripperDeadline:this.gripperDeadline,seenSize:this.seen.size,
-   stopRecord:this.stopRecord,violations:this.violations,lastRejection:this.lastRejection};}
+   stopRecord:this.stopRecord,stopHistorySize:this.stopHistory.length,
+   violations:this.violations,lastInvariantBreaches:this.lastInvariantBreaches,
+   lastRejection:this.lastRejection};}
 }
 function isObjCmd(c){return c!==null&&typeof c==='object'&&!Array.isArray(c);}
-module.exports={ControlCore,World,clamp,TELEMETRY_FRESH_MS,MOVE_TIMEOUT_MS,SEEN_CAPACITY,SEEN_RETENTION_MS};
+module.exports={ControlCore,World,clamp,TELEMETRY_FRESH_MS,MOVE_TIMEOUT_MS,SEEN_CAPACITY,SEEN_RETENTION_MS,STOP_HISTORY_MAX,DEADLINE_GRACE_MS};
