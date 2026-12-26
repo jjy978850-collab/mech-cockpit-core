@@ -586,7 +586,25 @@ ControlCore.prototype.pluginSnapshot=function(name){
   var snap=null;
   try{ snap=typeof entry.plugin.snapshot==="function"?entry.plugin.snapshot():null; }
   catch(e){ snap={error:String(e&&e.message||e)}; }
-  return {name:name,enabled:entry.enabled,snapshot:snap};
+  return {name:name,enabled:entry.enabled,snapshot:this._frozenCopy(snap)};
+};
+/* 受控只读快照：深拷贝 + 深度冻结，嵌套一并冻结。 */
+ControlCore.prototype._deepFreeze=function(value,seen){
+  seen=seen||new WeakSet();
+  if(!value||typeof value!=="object"||seen.has(value)) return value;
+  seen.add(value);
+  Object.keys(value).forEach(function(k){ this._deepFreeze(value[k],seen); },this);
+  return Object.freeze(value);
+};
+ControlCore.prototype._frozenCopy=function(value,seen){
+  seen=seen||new WeakMap();
+  if(!value||typeof value!=="object") return value;
+  if(seen.has(value)) return seen.get(value);
+  var copy=Array.isArray(value)?[]:{};
+  seen.set(value,copy);
+  Object.keys(value).forEach(function(k){
+    copy[k]=this._frozenCopy(value[k],seen); },this);
+  return Object.freeze(copy);
 };
 ControlCore.prototype._pluginSnapshot=function(){
   var a=this.adapter;
@@ -605,74 +623,169 @@ ControlCore.prototype._pluginSnapshot=function(){
       holding:!!a.holding}:null,
     endEffector:this.endEffectorWorld(),
     armPending:this._armPending(),gripperPending:this._gripperPending()};
-  return Object.freeze(snap);
+  return this._deepFreeze(snap);
 };
-ControlCore.prototype._pluginCtx=function(intent){
+/* 插件 ctx 单次可撤销（V0.5 复验 P1，与 Node core 同步）：每次
+   调用独立 token 绑定条目/来源/原租约/载体实例/session，结束
+   finally 立即撤销；一切副作用统一经 _pluginEffect 裁决。
+   钩子默认只读，安全停止为独立安全权限。 */
+ControlCore.prototype._pluginCtx=function(entry,intent,kind){
   var core=this;
-  return Object.freeze({
+  var token={active:true,entry:entry,kind:kind,
+    ownerId:intent?(intent.source?intent.source.ownerId:"local-manual")
+      :(this.lease?this.lease.ownerId:null),
+    lease:this.lease?{ownerId:this.lease.ownerId,leaseId:this.lease.leaseId,
+      generation:this.lease.generation}:null,
+    adapter:this.adapter,carrierId:this.adapter?this.adapter.id:null,
+    sessionId:this.sessionId,safetyStopped:false};
+  var ctx=Object.freeze({
     now:performance.now(),
-    snapshot:function(){ return core._pluginSnapshot(); },
+    snapshot:function(){
+      if(!token.active) throw new Error("plugin ctx revoked: snapshot after call end");
+      return core._pluginSnapshot(); },
     ok:function(detail,code){ return {ok:true,code:code||0,detail:detail}; },
     reject:function(code,reason){ return {ok:false,code:code,reason:reason}; },
-    emit:function(kind,msg){ core.emit(kind,msg); },
+    emit:function(kind2,msg){
+      return core._pluginEffect(token,"emit",function(){
+        core.emit(kind2,msg); return {ok:true,code:0,detail:"emitted"}; }); },
     requestActuator:function(req){
-      var a=core.adapter;
-      if(!core.canOperate())
-        return {ok:false,code:1004,reason:"actuator frozen in "+core.state};
-      if(!req||req.channel!=="gripper")
-        return {ok:false,code:1003,reason:"unknown actuator channel"};
-      if(!a.capabilities.arm||a.capabilities.gripper===false)
-        return {ok:false,code:1003,reason:a.id+" no gripper"};
-      if(typeof req.target!=="number"||!(req.target>=0&&req.target<=1))
-        return {ok:false,code:1011,reason:"gripper target in [0,1]"};
-      if(core._requireTelemetry(intent||{type:"PluginActuator"}))
-        return {ok:false,code:1012,
-          reason:"no fresh valid telemetry, motion refused"};
-      a.gripperTarget=req.target;
-      core.gripperDeadline=performance.now()+1500;
-      core._noteMotionResumed("Gripper");
-      return {ok:true,code:0,detail:"gripper target "+req.target};
-    },
+      return core._pluginEffect(token,"actuator",function(){
+        var a=core.adapter;
+        if(!core.canOperate())
+          return {ok:false,code:1004,reason:"actuator frozen in "+core.state};
+        if(!req||req.channel!=="gripper")
+          return {ok:false,code:1003,reason:"unknown actuator channel"};
+        if(!a.capabilities.arm||a.capabilities.gripper===false)
+          return {ok:false,code:1003,reason:a.id+" no gripper"};
+        if(typeof req.target!=="number"||!(req.target>=0&&req.target<=1))
+          return {ok:false,code:1011,reason:"gripper target in [0,1]"};
+        if(core._requireTelemetry(intent||{type:"PluginActuator"}))
+          return {ok:false,code:1012,
+            reason:"no fresh valid telemetry, motion refused"};
+        a.gripperTarget=req.target;
+        core.gripperDeadline=performance.now()+1500;
+        core._noteMotionResumed("Gripper");
+        return {ok:true,code:0,detail:"gripper target "+req.target};
+      }); },
     requestHolding:function(held){
-      var a=core.adapter;
-      if(!a||!a.capabilities.arm)
-        return {ok:false,code:1003,reason:"no arm carrier"};
-      a.holding=!!held;
-      return {ok:true,code:0,detail:"holding="+!!held};
-    },
+      return core._pluginEffect(token,"holding",function(){
+        var a=core.adapter;
+        if(typeof held!=="boolean")
+          return {ok:false,code:1011,reason:"holding must be boolean"};
+        if(!a||!a.capabilities.arm||a.capabilities.gripper===false)
+          return {ok:false,code:1003,reason:"no arm/gripper carrier"};
+        if(!core.canOperate())
+          return {ok:false,code:1004,reason:"holding frozen in "+core.state};
+        if(core._requireTelemetry(intent||{type:"PluginHolding"}))
+          return {ok:false,code:1012,
+            reason:"no fresh valid telemetry, motion refused"};
+        if(Math.abs(core._adapterSpeed())>0.5)
+          return {ok:false,code:1004,reason:"no holding change while moving"};
+        if(held&&!(a.gripperTarget>0.5))
+          return {ok:false,code:1004,
+            reason:"holding=true requires closed gripper target first"};
+        a.holding=held;
+        return {ok:true,code:0,detail:"holding="+held};
+      }); },
     requestSafetyStop:function(reason){
-      core._stopAll(reason||"plugin-stop");
-      core._supersedeStopConfirmations("plugin-reset");
-      if(core.state==="ACTIVE") core.state="READY";
-      return {ok:true,code:0,detail:"stopped"};
-    },
+      return core._pluginEffect(token,"safetyStop",function(){
+        core._stopAll(reason||"plugin-stop");
+        core._supersedeStopConfirmations("plugin-reset");
+        if(core.state==="ACTIVE") core.state="READY";
+        token.safetyStopped=true;
+        return {ok:true,code:0,detail:"stopped"};
+      }); },
     requestActuatorReset:function(opts){
-      opts=opts||{};
-      var a=core.adapter;
-      if(a&&typeof a.resetActuators==="function") a.resetActuators();
-      if(opts.freeze) core._freezeActuators();
-      else{ core.armDeadline=0; core.gripperDeadline=0; }
-      return {ok:true,code:0,detail:"actuators reset"};
-    },
+      return core._pluginEffect(token,"reset",function(){
+        opts=opts||{};
+        var a=core.adapter;
+        if(typeof opts!=="object"||Array.isArray(opts)||
+           (opts.freeze!==undefined&&typeof opts.freeze!=="boolean"))
+          return {ok:false,code:1011,reason:"reset opts invalid"};
+        if(!a) return {ok:false,code:1003,reason:"no carrier attached"};
+        var busy=!!a.holding||core._armPending()||
+          Math.abs(core._adapterSpeed())>0.15;
+        if(opts.freeze){
+          if(busy&&!token.safetyStopped)
+            return {ok:false,code:1004,
+              reason:"freeze reset while holding/moving requires safety stop first"};
+        }else if(busy)
+          return {ok:false,code:1004,
+            reason:"actuator reset refused while holding/moving/not stopped"};
+        if(typeof a.resetActuators==="function") a.resetActuators();
+        if(opts.freeze) core._freezeActuators();
+        else{ core.armDeadline=0; core.gripperDeadline=0; }
+        return {ok:true,code:0,detail:"actuators reset"};
+      }); },
     supersedeStopConfirmations:function(reason){
-      core._supersedeStopConfirmations(reason||"plugin-reset");
-      return {ok:true,code:0,detail:"stop confirmations superseded"};
-    }
+      return core._pluginEffect(token,"supersede",function(){
+        core._supersedeStopConfirmations(reason||"plugin-reset");
+        return {ok:true,code:0,detail:"stop confirmations superseded"};
+      }); }
   });
+  return {ctx:ctx,token:token};
+};
+/* 统一裁决点：一切插件副作用先过这里。 */
+ControlCore.prototype._pluginAdjudicate=function(token,kind){
+  function deny(code,reason){ return {ok:false,code:code,reason:reason}; }
+  if(!token||!token.active)
+    return deny(1024,"plugin ctx revoked/stale: call ended, write refused");
+  var entry=token.entry;
+  if(this.plugins.get(entry.plugin.name)!==entry||!entry.enabled)
+    return deny(entry.capabilityDisabled?1003:1022,
+      "plugin disabled "+entry.plugin.name+", write refused");
+  if(token.kind!=="action"&&kind!=="safetyStop")
+    return deny(1025,"lifecycle hook ctx is read-only (safety stop excepted)");
+  if(this.adapter!==token.adapter||
+     (this.adapter?this.adapter.id:null)!==token.carrierId||
+     this.sessionId!==token.sessionId)
+    return deny(1024,"plugin ctx bound to old carrier/session, write refused");
+  /* 停止独立权限仅限钩子；动作 ctx 一切副作用绑原租约。 */
+  if(kind==="safetyStop"&&token.kind!=="action") return null;
+  if(!token.lease) return deny(1014,"no control lease at call start");
+  if(this.pendingHandover)
+    return deny(1019,"handover pending, write refused");
+  if(!this.lease||this.lease.leaseId!==token.lease.leaseId||
+     this.lease.generation!==token.lease.generation)
+    return deny(1017,"lease changed since call start, write refused");
+  if(this.lease.ownerId!==token.ownerId||token.lease.ownerId!==token.ownerId)
+    return deny(1015,"source/lease owner mismatch, write refused");
+  if(this._arbNow()>=this.lease.expiresAt)
+    return deny(1016,"lease expired, write refused");
+  if(this.lease.carrierId!==token.carrierId||
+     this.lease.sessionId!==token.sessionId)
+    return deny(1017,"lease bound to old carrier/session");
+  if(kind==="safetyStop") return null;
+  if(!this.connected) return deny(1009,"disconnected, write refused");
+  if(this.estop||this.fault||this.state==="STOPPED"||this.state==="FAULT")
+    return deny(1005,"latched, plugin write refused");
+  return null;
+};
+ControlCore.prototype._pluginEffect=function(token,kind,fn){
+  var err=this._pluginAdjudicate(token,kind);
+  if(err) return err;
+  return fn();
+};
+ControlCore.prototype._withPluginCtx=function(entry,intent,kind,fn){
+  var made=this._pluginCtx(entry,intent,kind);
+  try{ return fn(made.ctx); }finally{ made.token.active=false; }
 };
 ControlCore.prototype._pluginHook=function(entry,type){
   if(!entry.enabled&&type!=="disabled") return;
   try{
     if(typeof entry.plugin.onEvent==="function")
-      entry.plugin.onEvent(type,this._pluginCtx(null));
+      this._withPluginCtx(entry,null,"hook",function(ctx){
+        entry.plugin.onEvent(type,ctx); });
   }catch(e){ this._pluginFault(entry,e); }
 };
 ControlCore.prototype.updatePlugins=function(dtMs){
   var self=this;
   this.plugins.forEach(function(entry){
     if(!entry.enabled||typeof entry.plugin.onTick!=="function") return;
-    try{ entry.plugin.onTick(self._pluginCtx(null),dtMs/1000); }
-    catch(e){ self._pluginFault(entry,e); }
+    try{
+      self._withPluginCtx(entry,null,"hook",function(ctx){
+        entry.plugin.onTick(ctx,dtMs/1000); });
+    }catch(e){ self._pluginFault(entry,e); }
   });
 };
 ControlCore.prototype._notifyPlugins=function(type){
@@ -700,7 +813,9 @@ ControlCore.prototype._dispatchPlugin=function(entry,intent){
         return this.reject(intent,(v&&v.reason)||"plugin params invalid",
           (v&&v.code)||1011);
     }
-    var res=def.execute(this._pluginCtx(intent),intent,intent);
+    var self=this;
+    var res=this._withPluginCtx(entry,intent,"action",function(ctx){
+      return def.execute(ctx,intent,intent); });
     if(!res||typeof res.ok!=="boolean")
       throw new Error("plugin action returned no result");
     if(res.ok){ if(res.detail) this.emit("sys",res.detail); return true; }

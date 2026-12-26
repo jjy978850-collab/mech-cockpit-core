@@ -2200,6 +2200,248 @@ function v4rig(carrier){
 check('V5-AC12','V0.4 regression suite all passing so far (239 incl. M10 below)',
  fail===0&&pass>=236,'pass='+pass+' fail='+fail);
 
+
+// ===== V0.5 复验 FIX01-FIX06：ctx 单次可撤销 + 统一裁决 =====
+// 探针插件捕获 ctx；每项 Node + HTML 两端查实际副作用，不只看返回码。
+function probeRig(pageMode){
+ const clock={now:0};let core,adapter,page=null;
+ if(pageMode){page=loadPageAdapters(clock);core=new page.ControlCore(()=>{});
+  adapter=new page.SixWheelArmAdapter();core.attach(adapter);pageCores.push(core);}
+ else{core=new ControlCore({now:()=>clock.now});allCores.push(core);
+  adapter=new SimCarrier('R-02');core.attach(adapter);}
+ const cap={action:null,hook:null,tick:null,snap:null};
+ const api={core,adapter,page,clock,cap,behavior:null,hookBehavior:null,
+  get now(){return clock.now;},
+  feed(){return pageMode?core.feedTelemetry()
+   :core.onTelemetry(adapter.telemetry());},
+  send(a){return pageMode?core.dispatch(page.Intent.simple(a))
+   :core.dispatchCommand(P.command(a,{},clock.now,1000));},
+  lease(){return core.leaseSnapshot();},
+  release(){const l=core.leaseSnapshot();if(!l)return null;
+   return pageMode?core.dispatch(page.Intent.release(l))
+    :core.dispatchCommand(P.command('ReleaseControl',
+      {ownerId:l.ownerId,leaseId:l.leaseId,generation:l.generation},
+      clock.now,1000));},
+  acquire(owner){if(pageMode)return core.dispatch(page.Intent.acquire(owner,600000));
+   const c=P.command('AcquireControl',{ownerId:owner,ttlMs:600000},clock.now,1000);
+   if(owner!=='local-manual')c.source={ownerId:owner};
+   return core.dispatchCommand(c);},
+  switchCarrier(){return pageMode?core.switchTo(new page.SurveyAdapter())
+   :core.switchTo(new SimCarrier('R-03',{arm:false,gripper:false,
+     poses:['park','scan'],workspace:null,maxSpeed:2.2}));},
+  setSpeed(v){adapter.actualSpeed=v;adapter.speed=v;}};
+ core.registerPlugin({name:'probe',
+  snapshot:()=>({nested:{x:1},list:[{y:2}]}),actions:{
+  Capture:{execute(ctx){cap.action=ctx;cap.snap=ctx.snapshot();
+   return ctx.ok('captured');}},
+  Probe:{execute(ctx){cap.action=ctx;
+   return api.behavior?api.behavior(ctx):ctx.ok('probe');}}},
+  onEvent(type,ctx){cap.hook=ctx;
+   if(api.hookBehavior)api.hookBehavior(type,ctx);},
+  onTick(ctx){cap.tick=ctx;
+   if(api.hookBehavior)api.hookBehavior('tick',ctx);}});
+ api.feed();api.send('Enable');api.feed();
+ return api;}
+const writeAttempts=ctx=>[
+ ctx.requestActuator({channel:'gripper',target:1}),
+ ctx.requestHolding(true),ctx.requestActuatorReset(),
+ ctx.requestSafetyStop('stale-ctx'),ctx.supersedeStopConfirmations('stale-ctx'),
+ ...(ctx.emit?[ctx.emit('sys','stale-ctx')]:[])];
+const allDenied=rs=>rs.every(r=>r&&r.ok===false);
+// FIX01 调用结束后旧 ctx 不可写 + 快照深度冻结
+for(const pageMode of[false,true]){
+ const r=probeRig(pageMode);r.send('Capture');
+ const snap=r.cap.snap;
+ let snapThrew=false;try{snap.carrier.holding=true;
+  snap.carrier.capabilities.arm=false;snap.endEffector.x=999;}catch(e){snapThrew=true;}
+ const deepFrozen=Object.isFrozen(snap)&&Object.isFrozen(snap.carrier)&&
+  Object.isFrozen(snap.carrier.capabilities)&&
+  Object.isFrozen(snap.carrier.armTarget)&&Object.isFrozen(snap.endEffector)&&
+  snap.carrier.holding===false&&r.adapter.capabilities.arm===true;
+ r.core.cmd={throttle:0.5,steer:0};r.core.state='ACTIVE';
+ r.adapter.gripperTarget=0.7;r.adapter.armTarget={reach:2.2,height:1,lateral:0};
+ const rs=writeAttempts(r.cap.action);
+ const ps=r.core.pluginSnapshot('probe');
+ let psThrew=false;try{ps.snapshot.nested.x=9;ps.snapshot.list[0].y=9;}
+ catch(e){psThrew=true;}
+ const psFrozen=Object.isFrozen(ps.snapshot)&&
+  Object.isFrozen(ps.snapshot.nested)&&Object.isFrozen(ps.snapshot.list)&&
+  Object.isFrozen(ps.snapshot.list[0])&&
+  r.core.pluginSnapshot('probe').snapshot.nested.x===1;
+ let snapAfterThrew=false;try{r.cap.action.snapshot();}catch(e){snapAfterThrew=true;}
+ check('V5-FIX01','revoked ctx after call cannot write; snapshot deep-frozen '+(pageMode?'page':'node'),
+  allDenied(rs)&&rs.every(x=>x.code===1024)&&deepFrozen&&psFrozen&&snapAfterThrew&&
+  r.adapter.gripperTarget===0.7&&r.adapter.holding===false&&
+  r.adapter.armTarget.reach===2.2&&r.core.cmd.throttle===0.5&&
+  r.core.state==='ACTIVE',
+  'codes='+rs.map(x=>x.code).join(','),pageMode?'page-extracted':'node');}
+// FIX02 禁用后旧 ctx / 调用中禁用均不可写
+for(const pageMode of[false,true]){
+ const r=probeRig(pageMode);r.send('Capture');r.core.disablePlugin('probe');
+ r.core.cmd={throttle:0.5,steer:0};r.adapter.gripperTarget=0.7;
+ r.adapter.armTarget={reach:2.2,height:1,lateral:0};
+ const rs1=writeAttempts(r.cap.action);
+ const noEffect1=r.adapter.gripperTarget===0.7&&!r.adapter.holding&&
+  r.adapter.armTarget.reach===2.2&&r.core.cmd.throttle===0.5;
+ const r2=probeRig(pageMode);let inner=null;
+ r2.adapter.armActual={reach:2,height:1,lateral:0};
+ r2.adapter.armTarget={reach:2,height:1,lateral:0};
+ r2.behavior=ctx=>{r2.core.disablePlugin('probe');
+  r2.core.cmd={throttle:0.5,steer:0};inner=writeAttempts(ctx);
+  return ctx.ok('probe');};
+ r2.send('Probe');
+ check('V5-FIX02','ctx writes denied after/during plugin disable '+(pageMode?'page':'node'),
+  allDenied(rs1)&&noEffect1&&allDenied(inner)&&
+  r2.adapter.gripperTarget===0&&!r2.adapter.holding&&
+  r2.adapter.armTarget.reach===2&&r2.core.cmd.throttle===0.5,
+  'codes='+rs1.map(x=>x.code).join(',')+'/'+inner.map(x=>x.code).join(','),
+  pageMode?'page-extracted':'node');}
+// FIX03 租约/来源变更后旧 ctx 不可写
+for(const pageMode of[false,true]){
+ const r=probeRig(pageMode);r.send('Capture');r.release();r.acquire('ai-1');r.feed();
+ r.core.cmd={throttle:0.5,steer:0};r.adapter.gripperTarget=0.7;
+ r.adapter.armTarget={reach:2.2,height:1,lateral:0};
+ const rs1=writeAttempts(r.cap.action);
+ const noEffect1=r.adapter.gripperTarget===0.7&&!r.adapter.holding&&
+  r.adapter.armTarget.reach===2.2&&r.core.cmd.throttle===0.5;
+ const r2=probeRig(pageMode);let inner=null;
+ r2.behavior=ctx=>{r2.release();r2.acquire('local-manual');r2.feed();
+  r2.core.cmd={throttle:0.5,steer:0};r2.adapter.gripperTarget=0.7;
+  r2.adapter.armTarget={reach:2.2,height:1,lateral:0};
+  inner=writeAttempts(ctx);return ctx.ok('probe');};
+ r2.send('Probe');
+ const r3=probeRig(pageMode);let expInner=null;
+ r3.behavior=ctx=>{r3.clock.now+=600001;
+  r3.core.cmd={throttle:0.5,steer:0};r3.adapter.gripperTarget=0.7;
+  expInner=writeAttempts(ctx);return ctx.ok('probe');};
+ r3.send('Probe');
+ check('V5-FIX03','ctx writes denied after lease/source change '+(pageMode?'page':'node'),
+  allDenied(rs1)&&noEffect1&&allDenied(inner)&&allDenied(expInner)&&
+  r3.adapter.gripperTarget===0.7&&!r3.adapter.holding&&
+  r3.core.cmd.throttle===0.5&&
+  r2.adapter.gripperTarget===0.7&&!r2.adapter.holding&&
+  r2.adapter.armTarget.reach===2.2&&r2.core.cmd.throttle===0.5,
+  'codes='+rs1.map(x=>x.code).join(',')+'/'+inner.map(x=>x.code).join(','),
+  pageMode?'page-extracted':'node');}
+// FIX04 载体/session 变更后旧 ctx 不可写
+for(const pageMode of[false,true]){
+ const r=probeRig(pageMode);r.send('Capture');const sw=r.switchCarrier();
+ const na=r.core.adapter;r.core.cmd={throttle:0.5,steer:0};
+ const rs1=writeAttempts(r.cap.action);
+ const noEffect1=sw&&!na.holding&&r.core.cmd.throttle===0.5;
+ const r2=probeRig(pageMode);r2.send('Capture');
+ r2.core.onDisconnect();r2.core.onReconnect();r2.acquire('local-manual');
+ r2.send('Enable');r2.feed();
+ r2.core.cmd={throttle:0.5,steer:0};r2.adapter.gripperTarget=0.7;
+ r2.adapter.armTarget={reach:2.2,height:1,lateral:0};
+ const rs2=writeAttempts(r2.cap.action);
+ const r3=probeRig(pageMode);let inner=null;
+ r3.behavior=ctx=>{r3.switchCarrier();r3.core.cmd={throttle:0.5,steer:0};
+  inner=writeAttempts(ctx);return ctx.ok('probe');};
+ r3.send('Probe');
+ check('V5-FIX04','ctx writes denied after carrier/session change '+(pageMode?'page':'node'),
+  allDenied(rs1)&&noEffect1&&allDenied(rs2)&&
+  r2.adapter.gripperTarget===0.7&&!r2.adapter.holding&&
+  r2.adapter.armTarget.reach===2.2&&r2.core.cmd.throttle===0.5&&
+  allDenied(inner)&&r3.core.cmd.throttle===0.5&&!r3.core.adapter.holding,
+  'codes='+rs1.map(x=>x.code).join(',')+'/'+rs2.map(x=>x.code).join(',')+
+  '/'+inner.map(x=>x.code).join(','),pageMode?'page-extracted':'node');}
+// FIX05 生命周期钩子默认只读；停止为独立安全权限
+for(const pageMode of[false,true]){
+ const r=probeRig(pageMode);let hookRs=null,tickRs=null;
+ r.adapter.armTarget={reach:2.2,height:1,lateral:0};
+ r.adapter.armActual={reach:2.2,height:1,lateral:0};
+ r.adapter.gripperTarget=0.7;
+ r.hookBehavior=(type,ctx)=>{if(type==='tick')tickRs=[
+   ctx.requestActuator({channel:'gripper',target:1}),
+   ctx.requestHolding(true),ctx.requestActuatorReset(),
+   ctx.supersedeStopConfirmations('hook'),
+   ...(ctx.emit?[ctx.emit('sys','hook')]:[])];
+  else if(type==='enabled')hookRs=[
+   ctx.requestActuator({channel:'gripper',target:1}),
+   ctx.requestHolding(true),ctx.requestActuatorReset()];};
+ r.core.disablePlugin('probe');r.core.enablePlugin('probe');
+ const hookReadOnly=allDenied(hookRs)&&r.adapter.gripperTarget===0&&
+  !r.adapter.holding&&r.adapter.armTarget.reach===2.2;
+ r.adapter.gripperTarget=0.7;r.core.updatePlugins(16);
+ const readOnly=hookReadOnly&&allDenied(tickRs)&&r.adapter.gripperTarget===0.7&&
+  !r.adapter.holding&&r.adapter.armTarget.reach===2.2;
+ // 钩子安全停止：独立权限（不查租约），但 ctx 撤销后不可再停
+ r.core.cmd={throttle:0.5,steer:0};r.core.state='ACTIVE';
+ let stopRes=null;r.hookBehavior=(type,ctx)=>{
+  if(type==='tick')stopRes=ctx.requestSafetyStop('hook-stop');};
+ r.core.updatePlugins(16);
+ const stopped=stopRes&&stopRes.ok&&r.core.cmd.throttle===0&&
+  r.core.state==='READY';
+ r.core.cmd={throttle:0.5,steer:0};r.core.state='ACTIVE';
+ const staleStop=r.cap.tick.requestSafetyStop('stale-hook');
+ let hookSnapThrew=false;try{r.cap.tick.snapshot();}catch(e){hookSnapThrew=true;}
+ check('V5-FIX05','hooks read-only, safety stop independent but revocable '+(pageMode?'page':'node'),
+  readOnly&&stopped&&staleStop&&staleStop.ok===false&&hookSnapThrew&&
+  r.core.cmd.throttle===0.5&&r.core.state==='ACTIVE',
+  'tickCodes='+(tickRs||[]).map(x=>x.code).join(','),
+  pageMode?'page-extracted':'node');}
+// FIX06 持有/复位经核心统一裁决
+for(const pageMode of[false,true]){
+ const okR=probeRig(pageMode);let valid=null;
+ okR.behavior=ctx=>{const a=ctx.requestActuator({channel:'gripper',target:1});
+  const h=ctx.requestHolding(true);valid=[a,h];return ctx.ok('probe');};
+ okR.send('Probe');
+ const validHolding=valid.every(x=>x.ok)&&okR.adapter.holding===true&&
+  okR.adapter.gripperTarget===1;
+ const badR=probeRig(pageMode);let badHold=null;
+ badR.behavior=ctx=>{badHold=ctx.requestHolding(true);return ctx.ok('probe');};
+ badR.send('Probe');
+ const fabricateDenied=badHold&&!badHold.ok&&badR.adapter.holding===false;
+ const staleR=probeRig(pageMode);let staleHold=null;
+ staleR.clock.now+=1000;
+ staleR.behavior=ctx=>{staleHold=ctx.requestActuator({channel:'gripper',target:1});
+  const h=ctx.requestHolding(true);staleHold=[staleHold,h];return ctx.ok('probe');};
+ staleR.send('Probe');
+ const staleDenied=allDenied(staleHold)&&!staleR.adapter.holding&&
+  staleR.adapter.gripperTarget===0;
+ const latR=probeRig(pageMode);latR.send('EStop');let latRs=null;
+ latR.behavior=ctx=>{latRs=[ctx.requestHolding(true),
+  ctx.requestActuatorReset(),ctx.requestActuatorReset({freeze:true})];
+  return ctx.ok('probe');};
+ latR.send('Probe');
+ const latchedDenied=allDenied(latRs)&&!latR.adapter.holding;
+ const resetOkR=probeRig(pageMode);let resetOk=null;
+ resetOkR.adapter.armActual={reach:2,height:1,lateral:0};
+ resetOkR.adapter.armTarget={reach:2,height:1,lateral:0};
+ resetOkR.adapter.gripper=0.7;resetOkR.adapter.gripperTarget=0.7;
+ resetOkR.behavior=ctx=>{resetOk=ctx.requestActuatorReset();
+  return ctx.ok('probe');};
+ resetOkR.send('Probe');
+ const resetValid=resetOk&&resetOk.ok&&
+  resetOkR.adapter.armTarget.reach===1.2&&resetOkR.adapter.gripperTarget===0;
+ const resetBadR=probeRig(pageMode);let resetBad=null;
+ resetBadR.adapter.holding=true;resetBadR.adapter.gripper=1;
+ resetBadR.adapter.gripperTarget=1;
+ resetBadR.adapter.armActual={reach:2,height:1,lateral:0};
+ resetBadR.adapter.armTarget={reach:2,height:1,lateral:0};
+ resetBadR.behavior=ctx=>{resetBad=[ctx.requestActuatorReset(),
+  ctx.requestActuatorReset({freeze:true})];return ctx.ok('probe');};
+ resetBadR.send('Probe');
+ const resetDenied=allDenied(resetBad)&&resetBadR.adapter.holding===true&&
+  resetBadR.adapter.armTarget.reach===2;
+ const forceR=probeRig(pageMode);let forceRs=null;
+ forceR.adapter.holding=true;forceR.adapter.gripper=1;
+ forceR.adapter.gripperTarget=1;
+ forceR.adapter.armActual={reach:2,height:1,lateral:0};
+ forceR.adapter.armTarget={reach:2.4,height:1,lateral:0};
+ forceR.behavior=ctx=>{forceRs=[ctx.requestSafetyStop('force'),
+  ctx.requestActuatorReset({freeze:true})];return ctx.ok('probe');};
+ forceR.send('Probe');
+ const forceValid=forceRs.every(x=>x.ok)&&forceR.adapter.holding===false&&
+  forceR.adapter.armTarget.reach===2;
+ check('V5-FIX06','holding/reset core-adjudicated, valid paths preserved '+(pageMode?'page':'node'),
+  validHolding&&fabricateDenied&&staleDenied&&latchedDenied&&
+  resetValid&&resetDenied&&forceValid,
+  'badHold='+(badHold&&badHold.code)+' lat='+(latRs||[]).map(x=>x.code).join(',')+
+  ' resetBad='+(resetBad||[]).map(x=>x.code).join(','),
+  pageMode?'page-extracted':'node');}
+
 // ===== M10 metrics integrity =====
 const invariantViolations=allCores.concat(pageCores).reduce((a,c)=>a+c.violations,0);
 const avg=a=>a.length?a.reduce((x,y)=>x+y,0)/a.length:0;

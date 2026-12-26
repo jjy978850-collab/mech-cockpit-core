@@ -159,8 +159,21 @@ class ControlCore{
   let snap=null;
   try{snap=typeof entry.plugin.snapshot==='function'?entry.plugin.snapshot():null;}
   catch(e){snap={error:String(e&&e.message||e)};}
-  return{name,enabled:entry.enabled,snapshot:snap};}
- // 受控只读快照：深拷贝 + 冻结，插件改不动核心/载体状态。
+  return{name,enabled:entry.enabled,snapshot:this._frozenCopy(snap)};}
+ // 受控只读快照：深拷贝 + 深度冻结（嵌套对象/数组一并冻结），
+ // 插件改不动核心/载体状态，发出的快照也不是活引用。
+ _deepFreeze(value,seen=new WeakSet()){
+  if(!value||typeof value!=='object'||seen.has(value))return value;
+  seen.add(value);
+  for(const k of Object.keys(value))this._deepFreeze(value[k],seen);
+  return Object.freeze(value);}
+ _frozenCopy(value,seen=new WeakMap()){
+  if(!value||typeof value!=='object')return value;
+  if(seen.has(value))return seen.get(value);
+  const copy=Array.isArray(value)?[]:{};
+  seen.set(value,copy);
+  for(const k of Object.keys(value))copy[k]=this._frozenCopy(value[k],seen);
+  return Object.freeze(copy);}
  _pluginSnapshot(){
   const a=this.adapter;
   const snap={now:this.now(),state:this.state,connected:this.connected,
@@ -175,17 +188,32 @@ class ControlCore{
     holding:!!a.holding}:null,
    endEffector:this.endEffectorWorld(),
    armPending:this.armPending(),gripperPending:this.gripperPending()};
-  return Object.freeze(snap);}
- // 通用执行器通道：插件提交请求，核心裁决后才落到载体。
- _pluginCtx(cmd){
+  return this._deepFreeze(snap);}
+ // 插件 ctx 单次可撤销（V0.5 复验 P1）：每次调用（动作 execute /
+ // onEvent / onTick）独立 token，绑定插件条目、来源、原租约
+ // （leaseId+generation+owner）、载体实例与 session；调用结束
+ // finally 立即撤销。插件长期持有旧 ctx 也写不了：所有有副作用
+ // 方法统一经 _pluginEffect -> _pluginAdjudicate 裁决，逐项查
+ // 调用有效期/插件启用/原租约/来源/载体 session，再查状态门。
+ // 生命周期钩子默认只读（快照可读），唯一例外是安全停止这一
+ // 独立安全权限（不查租约/状态/遥测，但仍查 token/启用/绑定）。
+ _pluginCtx(entry,cmd,kind){
   const core=this;
-  return Object.freeze({
+  const token={active:true,entry,kind,
+   ownerId:cmd?(cmd.source?cmd.source.ownerId:'local-manual')
+    :(this.lease?this.lease.ownerId:null),
+   lease:this.lease?{ownerId:this.lease.ownerId,leaseId:this.lease.leaseId,
+    generation:this.lease.generation}:null,
+   adapter:this.adapter,carrierId:this.adapter?this.adapter.id:null,
+   sessionId:this.sessionId,safetyStopped:false};
+  const ctx=Object.freeze({
    now:core.now(),
-   snapshot:()=>core._pluginSnapshot(),
+   snapshot(){if(!token.active)
+     throw new Error('plugin ctx revoked: snapshot after call end');
+    return core._pluginSnapshot();},
    ok:(detail,code=0)=>({ok:true,code,detail}),
    reject:(code,reason)=>({ok:false,code,reason}),
-   // 夹爪开合等通用执行器目标：状态机+能力+遥测门+独立期限。
-   requestActuator(req){
+   requestActuator(req){return core._pluginEffect(token,'actuator',()=>{
     const a=core.adapter;
     if(!core.canOperate())
      return{ok:false,code:ERR.ILLEGAL_STATE,reason:'actuator frozen in '+core.state};
@@ -199,38 +227,116 @@ class ControlCore{
     if(r)return r;
     a.gripperTarget=req.target;core.gripperDeadline=core.now()+1500;
     core._noteMotionResumed('Gripper');
-    return{ok:true,code:0,detail:'gripper target '+req.target};},
-   // 载体负载持有标志（业务判定在插件，落位经核心）。
-   requestHolding(held){
+    return{ok:true,code:0,detail:'gripper target '+req.target};});},
+   // 持有落位经核心裁决：可操作状态+能力+新鲜遥测+低速，且
+   // 持有=true 必须先有闭合目标，不能凭空伪造持有。
+   requestHolding(held){return core._pluginEffect(token,'holding',()=>{
     const a=core.adapter;
-    if(!a||!a.capabilities.arm)
-     return{ok:false,code:ERR.UNSUPPORTED,reason:'no arm carrier'};
-    a.holding=!!held;return{ok:true,code:0,detail:'holding='+!!held};},
-   // 安全停止请求（任务强制重置等）：核心执行 stopAll+冻结。
-   requestSafetyStop(reason){
+    if(typeof held!=='boolean')
+     return{ok:false,code:ERR.INVALID,reason:'holding must be boolean'};
+    if(!a||!a.capabilities.arm||a.capabilities.gripper===false)
+     return{ok:false,code:ERR.UNSUPPORTED,reason:'no arm/gripper carrier'};
+    if(!core.canOperate())
+     return{ok:false,code:ERR.ILLEGAL_STATE,reason:'holding frozen in '+core.state};
+    const r=core._requireTelemetry(cmd||{action:'PluginHolding'});
+    if(r)return r;
+    if(Math.abs(core._adapterSpeed())>0.5)
+     return{ok:false,code:ERR.ILLEGAL_STATE,reason:'no holding change while moving'};
+    if(held&&!(a.gripperTarget>0.5))
+     return{ok:false,code:ERR.ILLEGAL_STATE,
+      reason:'holding=true requires closed gripper target first'};
+    a.holding=held;return{ok:true,code:0,detail:'holding='+held};});},
+   // 安全停止独立权限：钩子/动作均可，不查租约，但 token 必须
+   // 有效、插件启用、载体/session 绑定未变。
+   requestSafetyStop(reason){return core._pluginEffect(token,'safetyStop',()=>{
     core._stopAll(reason||'plugin-stop');
     core._supersedeStopConfirmations('plugin-reset');
     if(core.state==='ACTIVE')core.state='READY';
-    return{ok:true,code:0,detail:'stopped'};},
-   // 执行器复位请求（目标回初始、持有清除），经核心落位。
-   requestActuatorReset(opts={}){
+    token.safetyStopped=true;
+    return{ok:true,code:0,detail:'stopped'};});},
+   // 执行器复位经核心裁决：普通复位要求未持有/执行器静止/停稳；
+   // 冻结复位（强制路径）若仍持有/运动/未停稳，必须先在本调用
+   // 内经安全停止。锁存/断连/租约变更一律拒绝（统一裁决点）。
+   requestActuatorReset(opts={}){return core._pluginEffect(token,'reset',()=>{
     const a=core.adapter;
-    if(a&&typeof a.resetActuators==='function')a.resetActuators();
+    if(!opts||typeof opts!=='object'||Array.isArray(opts)||
+       (opts.freeze!==undefined&&typeof opts.freeze!=='boolean'))
+     return{ok:false,code:ERR.INVALID,reason:'reset opts invalid'};
+    if(!a)return{ok:false,code:ERR.UNSUPPORTED,reason:'no carrier attached'};
+    const busy=!!a.holding||core.armPending()||
+     Math.abs(core._adapterSpeed())>0.15;
+    if(opts.freeze){if(busy&&!token.safetyStopped)
+      return{ok:false,code:ERR.ILLEGAL_STATE,
+       reason:'freeze reset while holding/moving requires safety stop first'};}
+    else if(busy)
+     return{ok:false,code:ERR.ILLEGAL_STATE,
+      reason:'actuator reset refused while holding/moving/not stopped'};
+    if(typeof a.resetActuators==='function')a.resetActuators();
     if(opts.freeze)core.freezeActuators();
     else{core.armDeadline=0;core.gripperDeadline=0;}
-    return{ok:true,code:0,detail:'actuators reset'};},
+    return{ok:true,code:0,detail:'actuators reset'};});},
    supersedeStopConfirmations(reason){
-    core._supersedeStopConfirmations(reason||'plugin-reset');
-    return{ok:true,code:0,detail:'stop confirmations superseded'};},
-  });}
+    return core._pluginEffect(token,'supersede',()=>{
+     core._supersedeStopConfirmations(reason||'plugin-reset');
+     return{ok:true,code:0,detail:'stop confirmations superseded'};});},
+  });
+  return{ctx,token};}
+ // 统一裁决点：一切插件副作用先过这里，插件无绕行入口。
+ _pluginAdjudicate(token,kind){
+  const deny=(code,reason)=>({ok:false,code,reason});
+  if(!token||!token.active)
+   return deny(ERR.PLUGIN_CTX_STALE,
+    'plugin ctx revoked/stale: call ended, write refused');
+  const entry=token.entry;
+  if(this.plugins.get(entry.plugin.name)!==entry||!entry.enabled)
+   return deny(entry.capabilityDisabled?ERR.UNSUPPORTED:ERR.PLUGIN_DISABLED,
+    'plugin disabled '+entry.plugin.name+', write refused');
+  if(token.kind!=='action'&&kind!=='safetyStop')
+   return deny(ERR.PLUGIN_READONLY,
+    'lifecycle hook ctx is read-only (safety stop excepted)');
+  if(this.adapter!==token.adapter||
+     (this.adapter?this.adapter.id:null)!==token.carrierId||
+     this.sessionId!==token.sessionId)
+   return deny(ERR.PLUGIN_CTX_STALE,
+    'plugin ctx bound to old carrier/session, write refused');
+  // 停止独立安全权限仅限钩子 ctx（无租约可绑）；动作 ctx 的
+  // 一切副作用（含停止/日志）仍绑原租约/来源，变更即拒绝。
+  if(kind==='safetyStop'&&token.kind!=='action')return null;
+  if(!token.lease)return deny(ERR.NO_LEASE,'no control lease at call start');
+  if(this.pendingHandover)
+   return deny(ERR.HANDOVER_PENDING,'handover pending, write refused');
+  if(!this.lease||this.lease.leaseId!==token.lease.leaseId||
+     this.lease.generation!==token.lease.generation)
+   return deny(ERR.LEASE_STALE,'lease changed since call start, write refused');
+  if(this.lease.ownerId!==token.ownerId||token.lease.ownerId!==token.ownerId)
+   return deny(ERR.NOT_OWNER,'source/lease owner mismatch, write refused');
+  if(this._arbNow()>=this.lease.expiresAt)
+   return deny(ERR.LEASE_EXPIRED,'lease expired, write refused');
+  if(this.lease.carrierId!==token.carrierId||
+     this.lease.sessionId!==token.sessionId)
+   return deny(ERR.LEASE_STALE,'lease bound to old carrier/session');
+  if(kind==='safetyStop')return null; // 已验 token/启用/绑定/原租约
+  if(!this.connected)return deny(ERR.DISCONNECTED,'disconnected, write refused');
+  if(this.estop||this.fault||this.state==='STOPPED'||this.state==='FAULT')
+   return deny(ERR.LATCHED,'latched, plugin write refused');
+  return null;}
+ _pluginEffect(token,kind,fn){
+  const err=this._pluginAdjudicate(token,kind);
+  if(err)return err;
+  return fn();}
+ _withPluginCtx(entry,cmd,kind,fn){
+  const{ctx,token}=this._pluginCtx(entry,cmd,kind);
+  try{return fn(ctx);}finally{token.active=false;}}
  _pluginHook(entry,type){
   if(!entry.enabled&&type!=='disabled')return;
   try{if(typeof entry.plugin.onEvent==='function')
-   entry.plugin.onEvent(type,this._pluginCtx(null));}
+   this._withPluginCtx(entry,null,'hook',
+    ctx=>entry.plugin.onEvent(type,ctx));}
   catch(e){this._pluginFault(entry,e);}}
  updatePlugins(dtMs){for(const entry of this.plugins.values()){
    if(!entry.enabled||typeof entry.plugin.onTick!=='function')continue;
-   try{entry.plugin.onTick(this._pluginCtx(null),dtMs/1000);}
+   try{this._withPluginCtx(entry,null,'hook',
+     ctx=>entry.plugin.onTick(ctx,dtMs/1000));}
    catch(e){this._pluginFault(entry,e);}}}
  _notifyPlugins(type){for(const entry of this.plugins.values())
   this._pluginHook(entry,type);}
@@ -253,7 +359,8 @@ class ControlCore{
     const v=def.validate(cmd.params);
     if(!v||!v.ok)return this.reject(cmd,(v&&v.code)||ERR.INVALID,
      (v&&v.reason)||'plugin params invalid');}
-   const res=def.execute(this._pluginCtx(cmd),cmd.params,cmd);
+   const res=this._withPluginCtx(entry,cmd,'action',
+    ctx=>def.execute(ctx,cmd.params,cmd));
    if(!res||typeof res.ok!=='boolean')
     throw new Error('plugin action returned no result');
    if(res.ok)this.onEvent(event('accepted',cmd.id,res.detail));
