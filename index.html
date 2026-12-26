@@ -499,11 +499,29 @@ ControlCore.prototype._resetTaskStats=function(){
 };
 ControlCore.prototype.attachWorld=function(world){ this.world=world; };
 ControlCore.prototype.attach = function(adapter){
-  /* 仅供初始化。运行期换载体必须走 switchTo 交接协议。 */
+  /* 仅供首次初始化；已初始化后 attach 等同换载体，走 switchTo 交接协议，
+     绝不清急停/故障锁存（M01）。 */
+  if(this.adapter) return this.switchTo(adapter);
   this.adapter = adapter;
-  this.state = "OFFLINE"; this.fault = null; this.estop = false;
   this.cmd = {throttle:0, steer:0}; this.lastMoveAt = 0;
   adapter.safeInitialize();
+  if(this.estop){ this.state="STOPPED"; adapter.halted=true; }
+  else if(this.fault){ this.state="FAULT"; }
+  else if(adapter.fault){ this.fault={code:adapter.fault,label:"载体自带故障"}; this.state="FAULT"; }
+  else this.state = "OFFLINE";
+  return true;
+};
+ControlCore.prototype._freezeActuators=function(){
+  var a=this.adapter; if(!a) return;
+  if(a.armActual&&a.armTarget) a.armTarget={reach:a.armActual.reach,height:a.armActual.height,lateral:a.armActual.lateral};
+  if(a.gripper!==undefined) a.gripperTarget=a.gripper;
+};
+ControlCore.prototype._armPending=function(){
+  var a=this.adapter; if(!a||!a.armActual||!a.armTarget) return false;
+  return Math.abs(a.armTarget.reach-a.armActual.reach)>0.02||
+         Math.abs(a.armTarget.height-a.armActual.height)>0.02||
+         Math.abs(a.armTarget.lateral-a.armActual.lateral)>0.02||
+         Math.abs((a.gripperTarget||0)-(a.gripper||0))>0.02;
 };
 ControlCore.prototype.speedLimit = function(){
   return this.adapter ? this.adapter.capabilities.maxSpeed : 0;
@@ -541,17 +559,17 @@ ControlCore.prototype.dispatch = function(intent){
       if(s==="STOPPED" || s==="FAULT")
         return this.reject(intent,"锁存状态 "+s+" 禁止 Disable 绕过：必须走复位流程");
       if(s==="OFFLINE") return this.reject(intent,"非法转换：已是 OFFLINE");
-      this._zeroCmd(); this.state="OFFLINE";
+      this._zeroCmd(); this._freezeActuators(); this.state="OFFLINE";
       this.emit("sys","Disable → OFFLINE"); return true;
     case "Stop":
       if(s==="ACTIVE" || s==="READY"){
-        this._zeroCmd(); this.state="READY";
+        this._zeroCmd(); this._freezeActuators(); this.state="READY";
         this.emit("","Stop → 目标速度归零，保持 READY"); return true;
       }
       return this.reject(intent,"非法转换："+s+" 不能 Stop"+(s==="OFFLINE"?"（未启动）":"（锁存保持，先复位）"));
     case "EStop":
       if(s==="STOPPED") return this.reject(intent,"急停已锁存，无需重复触发");
-      this.estop=true; this.state="STOPPED"; this._zeroCmd();
+      this.estop=true; this.state="STOPPED"; this._zeroCmd(); this._freezeActuators();
       if(this.adapter) this.adapter.halted=true;   // 全停：驱动+机械臂+夹爪一起冻结，持有不脱落
       this.emit("rej","⛔ E-STOP 急停全停锁存 → STOPPED（驱动/机械臂/夹爪全冻结，持有保持；普通指令/切换/Disable 均不可绕过）"); return true;
     case "Reset":
@@ -599,6 +617,12 @@ ControlCore.prototype.dispatch = function(intent){
     case "ResetTask": {
       if(s==="STOPPED"||s==="FAULT")
         return this.reject(intent,"锁存状态 "+s+" 禁止任务重置绕过：先停稳复位");
+      if(this.adapter && this.adapter.holding)
+        return this.reject(intent,"持有方块时禁止任务重置：先释放到放置区");
+      if(this.world && this.world.cube.held)
+        return this.reject(intent,"方块被持有，禁止任务重置");
+      if(this._armPending())
+        return this.reject(intent,"机械臂/夹爪运动中，禁止任务重置");
       if(this.adapter && Math.abs(this.adapter.telemetry().actualSpeed)>0.15)
         return this.reject(intent,"载体未停稳，拒绝任务重置");
       if(this.world) this.world.reset();
@@ -795,7 +819,7 @@ ControlCore.prototype.switchTo = function(next){
    立即清零运动指令，绝不残留。 */
 ControlCore.prototype.inputLost = function(source){
   var hadCmd = Math.abs(this.cmd.throttle)>0 || Math.abs(this.cmd.steer)>0;
-  this._zeroCmd(); this.lastMoveAt=0;
+  this._zeroCmd(); this._freezeActuators(); this.lastMoveAt=0;
   if(this.state==="ACTIVE") this.state="READY";
   if(hadCmd || source) this.emit("sys","输入丢失（"+source+"）→ 运动指令清零，目标速度归零");
   return true;
@@ -805,7 +829,7 @@ ControlCore.prototype.injectFault = function(code,label){
   if(this.state!=="READY" && this.state!=="ACTIVE")
     return this.reject(intent,"状态 "+this.state+" 不能注入故障（仅 READY/ACTIVE）");
   this.fault={code:code,label:label}; this.state="FAULT";
-  this._zeroCmd(); this.adapter.setFault(code);
+  this._zeroCmd(); this._freezeActuators(); this.adapter.setFault(code);
   this.emit("rej","⚠ 故障 "+code+" "+label+" → FAULT 锁存"); return true;
 };
 ControlCore.prototype.tick = function(now){

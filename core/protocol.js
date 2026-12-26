@@ -1,11 +1,82 @@
 'use strict';
-// Unified protocol: units m, m/s, ms; version 3
+// Unified protocol: units m, m/s, ms; version 3.
+// M06: runtime validation at the single entry point. Invalid messages are
+// rejected without mutating core state.
 const VERSION=3;
-const ERR={OK:0,EXPIRED:1001,DUPLICATE:1002,UNSUPPORTED:1003,ILLEGAL_STATE:1004,LATCHED:1005,OUT_OF_WORKSPACE:1006,FAR_GRASP:1007,EMPTY_GRASP:1008,DISCONNECTED:1009,STALE_TELEMETRY:1010};
+const ERR={OK:0,EXPIRED:1001,DUPLICATE:1002,UNSUPPORTED:1003,ILLEGAL_STATE:1004,LATCHED:1005,OUT_OF_WORKSPACE:1006,FAR_GRASP:1007,EMPTY_GRASP:1008,DISCONNECTED:1009,STALE_TELEMETRY:1010,INVALID:1011,NO_TELEMETRY:1012};
+const ACTIONS=new Set(['Enable','Disable','Stop','EStop','Reset','Move','SetArmPose','SetArmTarget','Gripper','ResetTask','ForceResetTask']);
+const MAX_TTL_MS=60000, CLOCK_SKEW_MS=1000;
 let _id=0;
 function command(action,params={},now=0,ttlMs=300,id){return{kind:'Command',version:VERSION,id:id??('cmd-'+(++_id)),action,params,issuedAt:now,expiry:now+ttlMs};}
 function telemetry(seq,state,pos,holding,extra={}){return{kind:'Telemetry',version:VERSION,seq,state,pos,holding,...extra};}
 function capability(carrierId,caps){return{kind:'Capability',version:VERSION,carrierId,...caps};}
 function fault(code,reason){return{kind:'Fault',version:VERSION,code,reason};}
 function event(type,commandId,detail){return{kind:'Event',version:VERSION,type,commandId:commandId||null,detail};}
-module.exports={VERSION,ERR,command,telemetry,capability,fault,event};
+const isObj=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
+const fin=(v,a,b)=>typeof v==='number'&&Number.isFinite(v)&&v>=a&&v<=b;
+function bad(reason){return{ok:false,code:ERR.INVALID,reason};}
+// Returns {ok:true} or {ok:false,code,reason}. Expiry staleness is NOT checked
+// here (core handles it, EStop exempt); structural expiry sanity is.
+function validateCommand(cmd,now){
+ if(!isObj(cmd))return bad('command not an object');
+ if(cmd.kind!=='Command')return bad('kind must be Command');
+ if(cmd.version!==VERSION)return bad('unsupported protocol version '+cmd.version);
+ if(typeof cmd.id!=='string'||!cmd.id||cmd.id.length>128)return bad('command id must be non-empty string <=128');
+ if(typeof cmd.action!=='string'||!cmd.action)return bad('action must be non-empty string');
+ if(!ACTIONS.has(cmd.action))return{ok:false,code:ERR.UNSUPPORTED,reason:'unknown action '+cmd.action};
+ if(!isObj(cmd.params))return bad('params must be an object');
+ if(!fin(cmd.issuedAt,-1e15,1e15))return bad('issuedAt must be finite number');
+ if(!fin(cmd.expiry,-1e15,1e15))return bad('expiry must be finite number');
+ if(cmd.expiry<=cmd.issuedAt)return bad('expiry must be after issuedAt');
+ if(cmd.expiry-cmd.issuedAt>MAX_TTL_MS)return bad('ttl exceeds '+MAX_TTL_MS+'ms');
+ if(cmd.issuedAt>now+CLOCK_SKEW_MS)return bad('issuedAt in future beyond skew');
+ const p=cmd.params;
+ switch(cmd.action){
+  case 'Move':
+   if(!fin(p.throttle,-2,2))return bad('throttle must be finite in [-2,2]');
+   if(!fin(p.steer,-2,2))return bad('steer must be finite in [-2,2]');
+   break;
+  case 'SetArmTarget':{
+   if(!isObj(p.target))return bad('target must be an object');
+   for(const k of['reach','height','lateral'])
+    if(!fin(p.target[k],-10,10))return bad('target.'+k+' must be finite in [-10,10]');
+   break;}
+  case 'SetArmPose':
+   if(typeof p.pose!=='string'||!p.pose||p.pose.length>32)return bad('pose must be non-empty string');
+   break;
+  case 'Gripper':
+   if(p.action!=='close'&&p.action!=='open')return bad('gripper action must be close|open');
+   break;
+  case 'ResetTask':
+   if(p.force!==undefined&&typeof p.force!=='boolean')return bad('force must be boolean');
+   break;
+  case 'ForceResetTask':
+   if(p.confirm!==true)return bad('ForceResetTask requires confirm:true');
+   break;
+ }
+ return{ok:true};
+}
+// ctx: {carrierId, sessionId, now}. Source/session binding is M04.
+function validateTelemetry(t,ctx={}){
+ if(!isObj(t))return bad('telemetry not an object');
+ if(t.kind!=='Telemetry')return bad('kind must be Telemetry');
+ if(t.version!==VERSION)return bad('unsupported protocol version '+t.version);
+ if(!Number.isInteger(t.seq)||t.seq<0)return bad('seq must be non-negative integer');
+ if(typeof t.carrierId!=='string'||!t.carrierId)return bad('carrierId required');
+ if(ctx.carrierId&&t.carrierId!==ctx.carrierId)return bad('telemetry carrier mismatch '+t.carrierId);
+ if(typeof t.sessionId!=='string'||!t.sessionId)return bad('sessionId required');
+ if(ctx.sessionId&&t.sessionId!==ctx.sessionId)return bad('telemetry session mismatch (old session)');
+ if(typeof t.state!=='string'||!t.state)return bad('state required');
+ if(!isObj(t.pos)||!fin(t.pos.x,-1000,1000)||!fin(t.pos.z,-1000,1000))return bad('pos.x/z must be finite in range');
+ if(t.pos.heading!==undefined&&!fin(t.pos.heading,-1e4,1e4))return bad('pos.heading finite');
+ if(typeof t.holding!=='boolean')return bad('holding must be boolean');
+ if(!fin(t.actualSpeed,-50,50))return bad('actualSpeed must be finite in [-50,50]');
+ if(t.targetSpeed!==undefined&&!fin(t.targetSpeed,-50,50))return bad('targetSpeed finite');
+ if(t.gripper!==undefined&&!fin(t.gripper,0,1))return bad('gripper in [0,1]');
+ if(t.armActual!==undefined){if(!isObj(t.armActual))return bad('armActual object');
+  for(const k of['reach','height','lateral'])if(!fin(t.armActual[k],-10,10))return bad('armActual.'+k+' finite');}
+ if(!fin(t.at,-1e15,1e15))return bad('at timestamp required finite');
+ if(ctx.now!==undefined&&t.at>ctx.now+CLOCK_SKEW_MS)return bad('telemetry timestamp in future');
+ return{ok:true};
+}
+module.exports={VERSION,ERR,ACTIONS,command,telemetry,capability,fault,event,validateCommand,validateTelemetry};
