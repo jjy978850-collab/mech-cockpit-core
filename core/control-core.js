@@ -103,6 +103,9 @@ class ControlCore{
    estop:this.estop,fault:!!this.fault,canOperate:this.canOperate(),
    telemetryFresh:this.telemetryFresh(),
    leaseOwner:this.lease?this.lease.ownerId:null,
+   // V0.6 P1: read-only lease generation id (no leaseId credential);
+   // plugins bind to it so same-owner re-grant cannot inherit work.
+   leaseGeneration:this.lease?this.lease.generation:null,
    carrier:a?{id:a.id,capabilities:JSON.parse(JSON.stringify(a.capabilities)),
     x:a.x,z:a.z,heading:a.heading,actualSpeed:this._adapterSpeed(),
     armActual:a.armActual?{...a.armActual}:null,

@@ -1,7 +1,7 @@
 'use strict';
 // V0.6 业务插件：路线巡逻。插件是意图源——只经 ctx 注册指令、
 // 读受控快照、请求安全停止；期望 Move 由宿主循环作为普通指令
-// 经核心裁决下发（ctx 无底盘通道，核心零改动，见 V0.6 goals）。
+// 经核心裁决下发（ctx 无底盘通道；核心仅快照暴露租约代际，见 goals）。
 const INVALID=1011,ILLEGAL_STATE=1004,LATCHED=1005,NO_TELEMETRY=1012;
 const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 const wrapAngle=a=>Math.atan2(Math.sin(a),Math.cos(a));
@@ -31,7 +31,7 @@ function createPatrolPlugin(opts={}){
  const plugin={name:'patrol',
   state:{status:'idle',waypoints:[],index:0,loop:false,speed:0.35,
    arriveRadius:0.8,visited:0,laps:0,reason:null,ownerId:null,
-   carrierId:null,desired:null},
+   leaseGeneration:null,carrierId:null,desired:null},
   snapshot(){const s=plugin.state;
    return{status:s.status,index:s.index,visited:s.visited,laps:s.laps,
     loop:s.loop,reason:s.reason,
@@ -53,7 +53,8 @@ function createPatrolPlugin(opts={}){
     return plugin._terminate('stopped',
      !snap.connected?'disconnect':snap.estop?'estop':
      snap.fault?'fault':'not-operable');
-   if(snap.leaseOwner!==s.ownerId||c.id!==s.carrierId)
+   if(snap.leaseOwner!==s.ownerId||
+      snap.leaseGeneration!==s.leaseGeneration||c.id!==s.carrierId)
     return plugin._terminate('stopped','lease-lost');
    if(!snap.telemetryFresh){s.desired=null;return;}
    const wp=s.waypoints[s.index];
@@ -94,7 +95,8 @@ function createPatrolPlugin(opts={}){
      s.index=0;s.loop=!!p.loop;s.speed=p.speed??0.35;
      s.arriveRadius=p.arriveRadius??0.8;
      s.visited=0;s.laps=0;s.reason=null;s.desired=null;
-     s.ownerId=snap.leaseOwner;s.carrierId=snap.carrier?snap.carrier.id:null;
+     s.ownerId=snap.leaseOwner;s.leaseGeneration=snap.leaseGeneration;
+     s.carrierId=snap.carrier?snap.carrier.id:null;
      s.status='running';
      return ctx.ok('patrol started: '+s.waypoints.length+' waypoints'+
       (s.loop?' (loop)':''));}},

@@ -2590,7 +2590,7 @@ for(const pageMode of[false,true]){
   ' supersededOnCommit='+supersededOnCommit+' forceKept='+forceKept,
   pageMode?'page-extracted':'node');}
 
-// ===== V0.6 巡逻插件 AC01-AC12（核心零改动） =====
+// ===== V0.6 巡逻插件 AC01-AC12（核心仅快照加代际字段，见 goals） =====
 function patrolRig(carrier,obstacles){
  let now=0;const core=new ControlCore({now:()=>now});allCores.push(core);
  const sim=carrier||new SimCarrier('R-02',{obstacles:obstacles||[]});
@@ -2605,13 +2605,20 @@ function patrolRig(carrier,obstacles){
    if(a==='Reset'&&p.resetNonce===undefined)p={...core.resetParams(),...p};
    return core.dispatchCommand(P.command(a,p,now,ttl,id));},
   feed:()=>core.onTelemetry(sim.telemetry()),
-  step:()=>{now+=50;const mv=plugins.patrol.desiredMove();
+  setNow:v=>{now=v;},
+  acquire:(ttl=600000)=>core.dispatchCommand(P.command('AcquireControl',
+   {ownerId:'local-manual',ttlMs:ttl},now,1000)),
+  release:()=>{const l=core.lease;return l?core.dispatchCommand(
+   P.command('ReleaseControl',{ownerId:l.ownerId,leaseId:l.leaseId,
+    generation:l.generation},now,1000)):null;},
+  // 宿主契约：先 tick（插件终止检查）再读期望 Move，与页面/sim 一致。
+  step:()=>{now+=50;core.tick(now);const mv=plugins.patrol.desiredMove();
    if(mv)api.send('Move',mv,300);
-   sim.step(0.05);core.tick(now);api.feed();},
+   sim.step(0.05);api.feed();},
   steps:n=>{for(let i=0;i<n;i++)api.step();},
   runUntil:(cond,max=2000)=>{let i=0;while(!cond()&&i++<max)api.step();return i;}};
  api.feed();return api;}
-// AC01 核心无巡逻概念（哈希零改动在交付报告以 sha256 为据）
+// AC01 核心无巡逻概念（核心改动范围在交付报告以 sha256 为据）
 {const protoSrc=fs.readFileSync(path.join(__dirname,'../core/protocol.js'),'utf8');
  check('V6-AC01','core/protocol free of patrol concepts',
   !/patrol|waypoint/i.test(coreSrc)&&!/patrol|waypoint/i.test(protoSrc));}
@@ -2704,6 +2711,95 @@ function patrolRig(carrier,obstacles){
   html.includes('createPatrolPlugin')&&html.includes('btnPatrol')&&
   html.includes('StartPatrol')&&html.includes('patrol.desiredMove'),
   '','page-extracted');}
+
+// ===== V0.6 P1 FIX01-FIX04：巡逻绑租约代际，同 owner 重获不复活 =====
+// 构造停稳中巡逻：desired 已生成、实际速度 0，释放/到期后同 owner
+// 立即重获（无 tick 间隔）会即时授予新代际——旧实现只绑 leaseOwner
+// 时巡逻在此复活。宿主 step 先 tick 再读 desired（与页面/sim 一致）。
+function patrolBound(){
+ const r=patrolRig();r.send('Enable');
+ r.send('StartPatrol',{waypoints:[{x:0,z:6}],speed:0.4});
+ r.core.tick(r.now);return r;}
+// FIX01 释放后同 owner 重获：代际变，巡逻终止不复活
+{const r=patrolBound();
+ const gen0=r.core.lease.generation,bound=r.patrol.state.leaseGeneration;
+ const desiredBefore=!!r.patrol.desiredMove();
+ const rel=r.release(),acq=r.acquire();
+ const gen1=r.core.lease&&r.core.lease.generation;
+ const snap=r.core._pluginSnapshot();
+ r.step();
+ check('V6-FIX01','release+same-owner reacquire: generation change terminates patrol',
+  desiredBefore&&bound===gen0&&rel.ok&&acq.ok&&gen1===gen0+1&&
+  snap.leaseGeneration===gen1&&!('leaseId' in snap)&&
+  r.patrol.state.status==='stopped'&&r.patrol.state.reason==='lease-lost'&&
+  r.patrol.desiredMove()===null&&r.core.cmd.throttle===0&&r.core.cmd.steer===0,
+  'gen '+gen0+'->'+gen1+' status='+r.patrol.state.status);}
+// FIX02 到期后同 owner 重获：同上（入口回收过期并授予新代际）
+{const r=patrolRig();r.release();const acq0=r.acquire(2000);r.send('Enable');
+ r.send('StartPatrol',{waypoints:[{x:0,z:6}],speed:0.4});
+ r.core.tick(r.now);
+ const gen0=r.core.lease.generation,bound=r.patrol.state.leaseGeneration;
+ const desiredBefore=!!r.patrol.desiredMove();
+ r.setNow(2000);r.feed();
+ const acq=r.acquire();
+ const gen1=r.core.lease&&r.core.lease.generation;
+ r.step();
+ check('V6-FIX02','expiry+same-owner reacquire: generation change terminates patrol',
+  acq0.ok&&desiredBefore&&bound===gen0&&acq.ok&&gen1===gen0+1&&
+  r.patrol.state.status==='stopped'&&r.patrol.state.reason==='lease-lost'&&
+  r.patrol.desiredMove()===null&&r.core.cmd.throttle===0&&r.core.cmd.steer===0,
+  'gen '+gen0+'->'+gen1+' status='+r.patrol.state.status);}
+// FIX03 新代际不继承；续租同代际不误杀；显式重启绑新代际
+{const r=patrolBound();const l0=r.core.lease,gen0=l0.generation;
+ const renew=r.core.dispatchCommand(P.command('RenewControl',
+  {ownerId:l0.ownerId,leaseId:l0.leaseId,generation:l0.generation,ttlMs:600000},
+  r.now,1000));
+ r.core.tick(r.now);
+ const renewKept=renew.ok&&r.patrol.state.status==='running'&&
+  r.patrol.state.leaseGeneration===gen0;
+ r.release();r.acquire();const gen1=r.core.lease.generation;
+ r.steps(10);
+ const noInherit=r.patrol.state.status==='stopped'&&
+  r.patrol.desiredMove()===null&&r.core.cmd.throttle===0&&
+  r.patrol.state.visited===0;
+ const restart=r.send('StartPatrol',{waypoints:[{x:0,z:6}],speed:0.4});
+ r.steps(20);
+ check('V6-FIX03','renew keeps patrol; new generation inherits nothing; explicit restart binds new gen',
+  renewKept&&gen1===gen0+1&&noInherit&&restart.ok&&
+  r.patrol.state.status==='running'&&r.patrol.state.leaseGeneration===gen1&&
+  (r.core.cmd.throttle!==0||Math.abs(r.sim.actualSpeed)>0.05),
+  'gen '+gen0+'->'+gen1+' status='+r.patrol.state.status);
+ r.send('StopPatrol');}
+// FIX04 两端目标归零：Node 与页面内联核心同场景，核心/载体目标均 0
+{const r=patrolBound();r.release();r.acquire();r.step();
+ const nodeZero=r.patrol.state.status==='stopped'&&
+  r.core.cmd.throttle===0&&r.core.cmd.steer===0&&
+  r.sim.cmd.throttle===0&&r.sim.cmd.steer===0&&r.core.targetSpeed()===0;
+ const clock={now:0};const page=loadPageAdapters(clock);
+ const pcore=new page.ControlCore(()=>{});pageCores.push(pcore);
+ const pad=new page.SixWheelArmAdapter();pcore.attach(pad);
+ const ppl=page.installTransportPlugins(pcore);
+ pcore.feedTelemetry();
+ pcore.dispatch(page.Intent.acquire('local-manual',600000));
+ pcore.dispatch(page.Intent.simple('Enable'));pcore.feedTelemetry();
+ const pStart=pcore.dispatch(page.Intent.patrol());
+ pcore.tick(clock.now);
+ const pGen0=pcore.lease.generation,pBound=ppl.patrol.state.leaseGeneration;
+ const pDesired=!!ppl.patrol.desiredMove();
+ pcore.dispatch(page.Intent.release(pcore.leaseSnapshot()));
+ pcore.dispatch(page.Intent.acquire('local-manual',600000));
+ const pGen1=pcore.lease&&pcore.lease.generation;
+ clock.now+=50;pcore.feedTelemetry();pcore.tick(clock.now);
+ const pmv=ppl.patrol.desiredMove();
+ if(pmv)pcore.dispatch(page.Intent.move(pmv.throttle,pmv.steer));
+ const pageZero=pStart&&pDesired&&pBound===pGen0&&pGen1===pGen0+1&&
+  ppl.patrol.state.status==='stopped'&&pmv===null&&
+  pcore.cmd.throttle===0&&pcore.cmd.steer===0&&
+  pad.cmd.throttle===0&&pad.cmd.steer===0;
+ check('V6-FIX04','release+reacquire target zero on node and page cores',
+  nodeZero&&pageZero,
+  'nodeZero='+nodeZero+' pageZero='+pageZero+' pGen '+pGen0+'->'+pGen1,
+  'page-extracted');}
 
 // ===== M10 metrics integrity =====
 const invariantViolations=allCores.concat(pageCores).reduce((a,c)=>a+c.violations,0);

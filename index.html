@@ -596,6 +596,7 @@ ControlCore.prototype._pluginSnapshot=function(){
     estop:this.estop,fault:!!this.fault,canOperate:this.canOperate(),
     telemetryFresh:this.telemetryFresh(),
     leaseOwner:this.lease?this.lease.ownerId:null,
+    leaseGeneration:this.lease?this.lease.generation:null,
     carrier:a?{id:a.id,
       capabilities:JSON.parse(JSON.stringify(a.capabilities)),
       x:a.x,z:a.z,heading:a.heading,actualSpeed:this._adapterSpeed(),
@@ -2034,7 +2035,7 @@ function createPatrolPlugin(opts){
   var plugin={name:"patrol",
     state:{status:"idle",waypoints:[],index:0,loop:false,speed:0.35,
       arriveRadius:0.8,visited:0,laps:0,reason:null,ownerId:null,
-      carrierId:null,desired:null},
+      leaseGeneration:null,carrierId:null,desired:null},
     snapshot:function(){ var s=plugin.state;
       return {status:s.status,index:s.index,visited:s.visited,laps:s.laps,
         loop:s.loop,reason:s.reason,
@@ -2057,7 +2058,8 @@ function createPatrolPlugin(opts){
         return plugin._terminate("stopped",
           !snap.connected?"disconnect":snap.estop?"estop":
           snap.fault?"fault":"not-operable");
-      if(snap.leaseOwner!==s.ownerId||c.id!==s.carrierId)
+      if(snap.leaseOwner!==s.ownerId||
+         snap.leaseGeneration!==s.leaseGeneration||c.id!==s.carrierId)
         return plugin._terminate("stopped","lease-lost");
       if(!snap.telemetryFresh){ s.desired=null; return; }
       var wp=s.waypoints[s.index];
@@ -2099,6 +2101,7 @@ function createPatrolPlugin(opts){
           s.arriveRadius=p.arriveRadius!==undefined?p.arriveRadius:0.8;
           s.visited=0; s.laps=0; s.reason=null; s.desired=null;
           s.ownerId=snap.leaseOwner;
+          s.leaseGeneration=snap.leaseGeneration;
           s.carrierId=snap.carrier?snap.carrier.id:null;
           s.status="running";
           return ctx.ok("patrol started: "+s.waypoints.length+" waypoints"+
@@ -2962,6 +2965,9 @@ function frame(){
   var dt=Math.min(clock.getDelta(),0.05), t=clock.elapsedTime, now=performance.now();
   /* ①② 输入产生意图（持续刷新，停手即过期） */
   core.feedTelemetry();
+  /* 宿主契约：先 tick（仲裁到期/插件终止检查，如巡逻租约代际变更）
+     再读巡逻期望，旧代际 desired 不会在新租约下被下发一帧。 */
+  core.tick(now);
   var intent=readDriveIntent();
   /* V0.6 巡逻：手动驾驶意图优先；无手动输入时下发巡逻期望 Move，
      仍经核心裁决（租约/状态机/遥测/过期同一套）。 */
@@ -2973,7 +2979,6 @@ function frame(){
     pulseLayer("ly-input"); pulseLayer("ly-intent");
     if(core.dispatch(intent)){ pulseLayer("ly-core"); pulseLayer("ly-adapter"); }
   }
-  core.tick(now);
   /* ④ 两个载体都推进（未选中者静止），⑤ 反馈来自适配器实测。
      未持有的方块是实体障碍：载体撞上会停，不会碾过去。 */
   var obs=obstacles;

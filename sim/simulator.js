@@ -82,9 +82,10 @@ if(require.main===module){
  console.log('simulator demo: patrol 2 waypoints');
  console.log(send('StartPatrol',{waypoints:[{x:0,z:-4},{x:4,z:0}],speed:0.4}));
  for(let i=0;i<1200&&plugins.patrol.state.status==='running';i++){
-  now+=50;const mv=plugins.patrol.desiredMove();
+  now+=50;core.tick(now); // 宿主契约：先 tick 终止检查，再读期望
+  const mv=plugins.patrol.desiredMove();
   if(mv)send('Move',mv,300);
-  sim.step(0.05);core.tick(now);core.onTelemetry(sim.telemetry());}
+  sim.step(0.05);core.onTelemetry(sim.telemetry());}
  console.log('patrol',JSON.stringify(plugins.patrol.snapshot()),
   'pos',sim.x.toFixed(2),sim.z.toFixed(2));
  for(let i=0;i<40;i++){now+=50;sim.step(0.05);core.tick(now);core.onTelemetry(sim.telemetry());}
