@@ -39,14 +39,18 @@ function createManipulationPlugin({world,record}={}){
      if(d>1.0){stats.farRejects++;emit({type:'farReject',dist:d});
       return ctx.reject(ERR.FAR_GRASP,
        'far grasp '+d.toFixed(2)+'m >1.00, gripper stays open');}
-     stats.graspAttempts++;emit({type:'graspAttempt',dist:d});
+     // 部分提交防护：核心请求全部成功后才写世界/统计/任务事件；
+     // 持有被拒时明确返回拒绝（夹爪目标已闭合、持有与世界不变）。
      const r=ctx.requestActuator({channel:'gripper',target:1});
      if(!r.ok)return r;
-     if(d<=0.6){ctx.requestHolding(true);
-      world.cube.held=true;world.cube.falling=false;
+     const h=ctx.requestHolding(d<=0.6);
+     if(!h.ok)return{...h,reason:(h.reason||'holding rejected')+
+      '; gripper target closed, holding/world/stats unchanged'};
+     stats.graspAttempts++;emit({type:'graspAttempt',dist:d});
+     if(d<=0.6){world.cube.held=true;world.cube.falling=false;
       emit({type:'grasped',dist:d});
       return ctx.ok('grasped d='+d.toFixed(2));}
-     ctx.requestHolding(false);stats.emptyGrasps++;
+     stats.emptyGrasps++;
      emit({type:'emptyGrasp',dist:d});
      return{ok:true,code:ERR.EMPTY_GRASP,
       detail:'empty grasp d='+d.toFixed(2)+' holding=false'};
@@ -59,7 +63,9 @@ function createManipulationPlugin({world,record}={}){
     const r=ctx.requestActuator({channel:'gripper',target:0});
     if(!r.ok)return r;
     if(snap.carrier.holding){
-     ctx.requestHolding(false);
+     const h=ctx.requestHolding(false);
+     if(!h.ok)return{...h,reason:(h.reason||'holding rejected')+
+      '; gripper target open, holding/world/stats unchanged'};
      const c=world.cube;c.held=false;c.falling=true;stats.releases++;
      const res=emit({type:'release',x:c.x,z:c.z,now:ctx.now});
      if(res&&typeof res.ok==='boolean')return res;

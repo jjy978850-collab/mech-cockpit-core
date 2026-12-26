@@ -2442,6 +2442,110 @@ for(const pageMode of[false,true]){
   ' resetBad='+(resetBad||[]).map(x=>x.code).join(','),
   pageMode?'page-extracted':'node');}
 
+// ===== V0.5 复验 FIX07-FIX09：插件部分提交 =====
+// 在核心请求边界注入拒绝（否则同步路径不可达），Node/HTML 均查
+// 世界/任务/统计/载体实际状态：核心失败不得提交业务状态或报成功。
+function businessRig(pageMode){
+ const clock={now:0};let core,adapter,page=null,plugins;
+ if(pageMode){page=loadPageAdapters(clock);core=new page.ControlCore(()=>{});
+  adapter=new page.SixWheelArmAdapter();core.attach(adapter);pageCores.push(core);
+  plugins=page.installTransportPlugins(core);}
+ else{core=new ControlCore({now:()=>clock.now});allCores.push(core);
+  adapter=new SimCarrier('R-02');core.attach(adapter);
+  plugins=installTransportPlugins(core);}
+ const api={core,adapter,page,clock,plugins,world:plugins.world,
+  get task(){return plugins.transport.state;},
+  get stats(){return plugins.manipulation.stats;},
+  feed(){return pageMode?core.feedTelemetry()
+   :core.onTelemetry(adapter.telemetry());},
+  send(a,params={}){
+   if(!pageMode)return core.dispatchCommand(P.command(a,params,clock.now,1000));
+   const intent=a==='Gripper'?page.Intent.gripper(params.action)
+    :a==='ForceResetTask'?page.Intent.forceResetTask():page.Intent.simple(a);
+   const ok=core.dispatch(intent);
+   return{ok,code:ok?0:(core.lastRejection&&core.lastRejection.code),
+    reason:core.lastRejection&&core.lastRejection.reason};},
+  failKind(kind){const orig=core._pluginEffect.bind(core);
+   core._pluginEffect=(token,k,fn)=>k===kind
+    ?{ok:false,code:1099,reason:'injected '+kind+' rejection'}:orig(token,k,fn);},
+  place(height=0.45){adapter.x=0;adapter.z=1;adapter.heading=0;
+   adapter.armActual={reach:2,height,lateral:0};
+   adapter.armTarget={reach:2,height,lateral:0};
+   adapter.gripper=0;adapter.gripperTarget=0;adapter.holding=false;
+   if('actualSpeed'in adapter)adapter.actualSpeed=0;adapter.speed=0;
+   plugins.world.cube={x:0,y:0.3,z:3,held:false,falling:false};
+   api.feed();api.send('Enable');api.feed();}};
+ return api;}
+// FIX07 持有拒绝：抓取/抓空/释放均不标记世界或计数成功
+for(const pageMode of[false,true]){
+ const r=businessRig(pageMode);r.place();r.failKind('holding');
+ const close=r.send('Gripper',{action:'close'});
+ const closeClean=!close.ok&&close.code===1099&&!r.adapter.holding&&
+  !r.world.cube.held&&!r.world.cube.falling&&r.stats.graspAttempts===0&&
+  r.task.graspAttempts===0&&r.adapter.gripperTarget===1;
+ const e=businessRig(pageMode);e.place(1.1);e.failKind('holding');
+ const empty=e.send('Gripper',{action:'close'});
+ const emptyClean=!empty.ok&&empty.code===1099&&!e.adapter.holding&&
+  !e.world.cube.held&&e.stats.graspAttempts===0&&e.stats.emptyGrasps===0&&
+  e.task.graspAttempts===0&&e.task.emptyGrasps===0&&e.adapter.gripperTarget===1;
+ const o=businessRig(pageMode);o.place();
+ const grasp=o.send('Gripper',{action:'close'});o.failKind('holding');
+ const open=o.send('Gripper',{action:'open'});
+ const releaseClean=grasp.ok&&!open.ok&&open.code===1099&&o.adapter.holding&&
+  o.world.cube.held&&!o.world.cube.falling&&o.stats.releases===0&&
+  o.task.releases===0&&o.task.lastPlacement===null&&o.adapter.gripperTarget===0;
+ check('V5-FIX07','holding rejection commits no world/stats/task success '+(pageMode?'page':'node'),
+  closeClean&&emptyClean&&releaseClean,
+  'close='+close.code+' empty='+empty.code+' open='+open.code,
+  pageMode?'page-extracted':'node');}
+// FIX08 普通复位拒绝：世界/任务/执行器不提交重置
+for(const pageMode of[false,true]){
+ const setup=()=>{const r=businessRig(pageMode);r.place();
+  r.world.cube={x:2,y:1,z:-2,held:false,falling:true};
+  Object.assign(r.task,{complete:true,graspAttempts:3,emptyGrasps:1,
+   farRejects:2,releases:1,forcedResets:2,lastEvent:'keep',
+   lastPlacement:{dist:0.5,inside:true}});
+  r.adapter.armActual={reach:2,height:1,lateral:0};
+  r.adapter.armTarget={reach:2,height:1,lateral:0};
+  r.adapter.gripper=0.4;r.adapter.gripperTarget=0.4;r.feed();return r;};
+ const unchanged=r=>r.world.cube.x===2&&r.world.cube.y===1&&
+  r.world.cube.z===-2&&r.world.cube.falling&&r.task.complete&&
+  r.task.graspAttempts===3&&r.task.forcedResets===2&&
+  r.task.lastEvent==='keep'&&r.adapter.armTarget.reach===2&&
+  r.adapter.gripperTarget===0.4&&!r.adapter.holding;
+ const r=setup();r.failKind('reset');
+ const res=r.send('ResetTask');
+ const resetClean=!res.ok&&res.code===1099&&unchanged(r);
+ const s=setup();s.failKind('supersede');
+ const sup=s.send('ResetTask');
+ const supClean=!sup.ok&&sup.code===1099&&unchanged(s);
+ check('V5-FIX08','normal reset rejection commits no world/task/actuator reset '+(pageMode?'page':'node'),
+  resetClean&&supClean,'reset='+res.code+' supersede='+sup.code,
+  pageMode?'page-extracted':'node');}
+// FIX09 强制复位中途失败：不报成功，业务不变，安全停止状态明确
+for(const pageMode of[false,true]){
+ const setup=()=>{const r=businessRig(pageMode);r.place();
+  const g=r.send('Gripper',{action:'close'});
+  r.core.state='ACTIVE';r.core.cmd={throttle:0.5,steer:0};
+  r.adapter.apply(r.core.cmd);return{r,g};};
+ const a=setup();a.r.failKind('safetyStop');
+ const stopFail=a.r.send('ForceResetTask',{confirm:true});
+ const stopClean=a.g.ok&&!stopFail.ok&&stopFail.code===1099&&
+  a.r.adapter.holding&&a.r.world.cube.held&&a.r.task.graspAttempts===1&&
+  a.r.task.forcedResets===0&&a.r.adapter.gripperTarget===1&&
+  a.r.core.cmd.throttle===0.5&&a.r.core.state==='ACTIVE';
+ const b=setup();b.r.failKind('reset');
+ const resetFail=b.r.send('ForceResetTask',{confirm:true});
+ const resetClean=b.g.ok&&!resetFail.ok&&resetFail.code===1099&&
+  b.r.adapter.holding&&b.r.world.cube.held&&!b.r.world.cube.falling&&
+  b.r.task.graspAttempts===1&&b.r.task.forcedResets===0&&
+  b.r.core.cmd.throttle===0&&b.r.core.state==='READY'&&
+  b.r.adapter.gripperTarget===b.r.adapter.gripper&&
+  b.r.adapter.armTarget.reach===b.r.adapter.armActual.reach;
+ check('V5-FIX09','force reset mid-failure: no success, business intact, stopped state explicit '+(pageMode?'page':'node'),
+  stopClean&&resetClean,'stop='+stopFail.code+' reset='+resetFail.code,
+  pageMode?'page-extracted':'node');}
+
 // ===== M10 metrics integrity =====
 const invariantViolations=allCores.concat(pageCores).reduce((a,c)=>a+c.violations,0);
 const avg=a=>a.length?a.reduce((x,y)=>x+y,0)/a.length:0;

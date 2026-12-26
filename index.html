@@ -1894,22 +1894,25 @@ function createManipulationPlugin(opts){
             return ctx.reject(1007,"距离方块 "+d.toFixed(2)+
               " m，超出抓取包络（≤0.60m 才可抓），远距离抓取拒绝，夹爪保持张开");
           }
-          stats.graspAttempts++; emit({type:"graspAttempt",dist:d});
+          /* 部分提交防护（与 Node 同步）：核心请求全部成功后才写
+             世界/统计/任务事件；持有被拒返回拒绝、不报成功。 */
           var r=ctx.requestActuator({channel:"gripper",target:1});
           if(!r.ok) return r;
+          var h=ctx.requestHolding(d<=0.6);
+          if(!h.ok) return {ok:false,code:h.code,
+            reason:(h.reason||"holding rejected")+
+            "; gripper target closed, holding/world/stats unchanged"};
+          stats.graspAttempts++; emit({type:"graspAttempt",dist:d});
           if(d<=0.6){
-            ctx.requestHolding(true);
             world.cube.held=true; world.cube.falling=false;
             emit({type:"grasped",dist:d});
-            ctx.emit("sys","✓ 抓取成功：夹爪距方块 "+d.toFixed(2)+
+            return ctx.ok("✓ 抓取成功：夹爪距方块 "+d.toFixed(2)+
               " m，持有=true。抬升到搬运位后驶向绿色放置区");
-            return ctx.ok(null);
           }
-          ctx.requestHolding(false); stats.emptyGrasps++;
+          stats.emptyGrasps++;
           emit({type:"emptyGrasp",dist:d});
-          ctx.emit("warn","⚠ 抓空：夹爪距方块 "+d.toFixed(2)+
-            " m（>0.60m 包络），夹爪已闭合但持有=false。松开 H，重新对准再抓");
-          return {ok:true,code:1008,detail:null};
+          return {ok:true,code:1008,detail:"⚠ 抓空：夹爪距方块 "+d.toFixed(2)+
+            " m（>0.60m 包络），夹爪已闭合但持有=false。松开 H，重新对准再抓"};
         }
         if(snap.carrier.gripperTarget<0.5&&!snap.carrier.holding)
           return ctx.reject(1004,"夹爪已张开且未持有，无可释放");
@@ -1919,15 +1922,17 @@ function createManipulationPlugin(opts){
         var r2=ctx.requestActuator({channel:"gripper",target:0});
         if(!r2.ok) return r2;
         if(snap.carrier.holding){
-          ctx.requestHolding(false);
+          var h2=ctx.requestHolding(false);
+          if(!h2.ok) return {ok:false,code:h2.code,
+            reason:(h2.reason||"holding rejected")+
+            "; gripper target open, holding/world/stats unchanged"};
           var c=world.cube; c.held=false; c.falling=true; stats.releases++;
           var res=emit({type:"release",x:c.x,z:c.z,now:ctx.now});
           if(res&&typeof res.ok==="boolean") return res;
           return ctx.ok(null);
         }
         emit({type:"openedEmpty"});
-        ctx.emit("","夹爪松开（未持有），可重新对准方块");
-        return ctx.ok(null);
+        return ctx.ok("夹爪松开（未持有），可重新对准方块");
       }
     }}};
 }
@@ -1997,8 +2002,14 @@ function createTransportTaskPlugin(opts){
             return ctx.reject(1004,"机械臂/夹爪运动中，禁止任务重置");
           if(snap.carrier&&Math.abs(snap.carrier.actualSpeed)>0.15)
             return ctx.reject(1004,"载体未停稳，拒绝任务重置");
-          ctx.supersedeStopConfirmations("plugin-reset");
-          world.reset(); ctx.requestActuatorReset();
+          /* 核心请求全部成功后才提交世界/任务重置（与 Node 同步）。 */
+          var sup=ctx.supersedeStopConfirmations("plugin-reset");
+          if(!sup.ok) return sup;
+          var rst=ctx.requestActuatorReset();
+          if(!rst.ok) return {ok:false,code:rst.code,
+            reason:(rst.reason||"actuator reset rejected")+
+            "; world/task unchanged"};
+          world.reset();
           plugin.state=freshTransportState();
           return ctx.ok("任务重置：方块回作业区、夹爪张开、持有清除，重新开始搬运");
         }
@@ -2012,8 +2023,15 @@ function createTransportTaskPlugin(opts){
           var snap=ctx.snapshot();
           if(snap.state==="STOPPED"||snap.state==="FAULT")
             return ctx.reject(1005,"锁存状态 "+snap.state+" 禁止强制任务重置：先停稳复位");
-          ctx.requestSafetyStop("force-reset");
-          world.reset(); ctx.requestActuatorReset({freeze:true});
+          /* 多步失败状态明确（与 Node 同步）：停止失败不提交；
+             停止成功但复位被拒时载体已停/冻结，世界任务不重置。 */
+          var stop=ctx.requestSafetyStop("force-reset");
+          if(!stop.ok) return stop;
+          var rst2=ctx.requestActuatorReset({freeze:true});
+          if(!rst2.ok) return {ok:false,code:rst2.code,
+            reason:(rst2.reason||"actuator reset rejected")+
+            "; carrier safety-stopped, world/task unchanged"};
+          world.reset();
           var forced=plugin.state.forcedResets+1;
           plugin.state=freshTransportState();
           plugin.state.forcedResets=forced;

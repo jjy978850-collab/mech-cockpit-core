@@ -52,8 +52,14 @@ function createTransportTaskPlugin({world}={}){
       return ctx.reject(ILLEGAL_STATE,'arm/gripper moving, ResetTask refused');
      if(snap.carrier&&Math.abs(snap.carrier.actualSpeed)>0.15)
       return ctx.reject(ILLEGAL_STATE,'not stopped');
-     ctx.supersedeStopConfirmations('plugin-reset');
-     world.reset();ctx.requestActuatorReset();
+     // 核心请求全部成功后才提交世界/任务重置；任一被拒原样返回，
+     // 世界、任务计数与执行器目标均不重置。
+     const sup=ctx.supersedeStopConfirmations('plugin-reset');
+     if(!sup.ok)return sup;
+     const rst=ctx.requestActuatorReset();
+     if(!rst.ok)return{...rst,reason:(rst.reason||'actuator reset rejected')+
+      '; world/task unchanged'};
+     world.reset();
      plugin.state=freshState();
      return ctx.ok('task reset');}},
    ForceResetTask:{
@@ -62,8 +68,15 @@ function createTransportTaskPlugin({world}={}){
     execute(ctx){const snap=ctx.snapshot();
      if(snap.state==='STOPPED'||snap.state==='FAULT')
       return ctx.reject(LATCHED,'latched, force reset refused');
-     ctx.requestSafetyStop('force-reset');
-     world.reset();ctx.requestActuatorReset({freeze:true});
+     // 多步失败状态明确：安全停止失败则什么都不提交；停止成功但
+     // 执行器复位被拒时载体保持已停/冻结，世界与任务不重置、
+     // forcedResets 不计数，返回拒绝而非成功。
+     const stop=ctx.requestSafetyStop('force-reset');
+     if(!stop.ok)return stop;
+     const rst=ctx.requestActuatorReset({freeze:true});
+     if(!rst.ok)return{...rst,reason:(rst.reason||'actuator reset rejected')+
+      '; carrier safety-stopped, world/task unchanged'};
+     world.reset();
      const forced=plugin.state.forcedResets+1;
      plugin.state=freshState();plugin.state.forcedResets=forced;
      return ctx.ok('force task reset (explicit)');}},
