@@ -151,3 +151,40 @@ DoS), fixed by putting Reset on the safety channel; R3-DEDUP boundary
 expectation updated accordingly (Reset at retention boundary now
 succeeds via safety channel, its replay is DUPLICATE). One R3-STOP
 check updated: no-nonce post-request sample no longer confirms.
+
+## Round5 re-review fixes
+Pass: 186 / Fail: 0 (original 179 retained; +7 R5 checks).
+By environment: node 168 pass, page-extracted 18 pass (index.html inline
+core extracted via tests/web-adapter.js; NOT a real-browser run).
+Invariant violations (monitor only, registered Node+page cores): 0.
+- R5 P0 Reset latch binding (Node + page): Reset no longer inherits the
+  safety-channel expiry exemption. Every new latch engagement (EStop,
+  fault injection, carrier fault on attach/switch) mints a new
+  latchGeneration + resetNonce; Reset must carry confirm:true +
+  current latchGen + current resetNonce (resetParams()/
+  makeResetCommand() in Node, Intent.reset(core) in page, read at
+  issue time) and be unexpired. Regression: gen1 Reset delayed (long
+  TTL, unexpired) into gen2 latch rejected LATCHED, unconfirmed plain
+  Reset rejected, expired bound Reset rejected EXPIRED with latch kept;
+  bound fresh Reset clears. Page mirror incl. expired intent.
+- R5 P1-2 Reset retry semantics: safety id recorded only on success.
+  Reset while not stopped rejected ILLEGAL_STATE, same id retried after
+  stopping succeeds (not DUPLICATE); expired first presentation does
+  not consume id, same-id fresh succeeds, replay of the successful
+  Reset is DUPLICATE. Node + page.
+- R5 P1-1 differential test decontaminated: 30 telemetry inputs each on
+  a FRESH Node core and FRESH page core (no shared seq:100), asserting
+  per-input expected accept/reject (8 legal boundary values explicitly
+  true: valid, gripper=1, actualSpeed=50, pos.x=1000, age=500,
+  future=1000, stopAck ok, ignored grip field), not only Node===page.
+- R5 P1-3 stop feedback: arm carriers always verify arm+gripper actual
+  feedback against the frozen target on the nonce sample, even when
+  initially at rest (initial*Pending now diagnostic only); deviating
+  or missing arm/gripper feedback does not confirm, correct does.
+  No-arm carriers confirm on chassis+nonce. Node + page. (Protocol has
+  no arm-velocity field; confirmation is position-at-target on the
+  causal nonce sample, labelled as such.)
+Anomalies retained: first R5 run 3 fails -- R3-DEDUP and R4-REPLAY x2
+used unbound plain Reset, correctly rejected by the new binding;
+test operator helpers updated to issue bound Reset at issue time
+(rig send / local send / page mk / consist step), checks retained.

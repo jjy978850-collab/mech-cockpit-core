@@ -19,6 +19,9 @@ function rig(carrier){
  const world=new World();core.attachWorld(world);core.attach(sim);
  const api={core,sim,world,get now(){return now;},
   send:(a,p={},ttl=1000,id)=>{const t0=process.hrtime.bigint();
+    // Operator issuing Reset now binds to the current latch (R5);
+    // explicit params (stale/expired crafted cases) are left untouched.
+    if(a==='Reset'&&p.resetNonce===undefined)p={...core.resetParams(),...p};
     const r=core.dispatchCommand(P.command(a,p,now,ttl,id));
     cmdResponseMs.push(Number(process.hrtime.bigint()-t0)/1e6);return r;},
   feed:()=>core.onTelemetry(core.adapter.telemetry()),
@@ -531,7 +534,8 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
 {let now=0;const core=new ControlCore({now:()=>now,seenCapacity:3,seenRetentionMs:60000});
  const sim=new SimCarrier('R-02');core.attachWorld(new World());core.attach(sim);
  core.onTelemetry(sim.telemetry());
- const send=(a,id)=>core.dispatchCommand(P.command(a,{},now,1000,id));
+ const send=(a,id)=>core.dispatchCommand(P.command(a,
+   a==='Reset'?core.resetParams():{},now,1000,id));
  send('Enable','e1');send('Stop','a');send('Stop','b');
  const dup=send('Stop','a');
  const full=send('Stop','c');const cConsumed=core.seen.has('c');
@@ -541,7 +545,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
  now=61000;const atBoundary=send('Reset','c'); // retainUntil inclusive: still protected
  now=61001;core.onTelemetry(sim.telemetry());
  const reuseC=send('Reset','c');
- check('R3-DEDUP','full cache: duplicate rejected, new DEDUP_FULL not consumed, EStop/Reset safety exempt (R4), safety replay rejected',
+ check('R3-DEDUP','full cache: duplicate rejected, new DEDUP_FULL not consumed, EStop exempt, bound Reset recovers, successful Reset replay rejected (R5)',
   !dup.ok&&dup.code===P.ERR.DUPLICATE&&!full.ok&&full.code===P.ERR.DEDUP_FULL&&!cConsumed&&
   allFull&&!dupAfter.ok&&dupAfter.code===P.ERR.DUPLICATE&&estop.ok&&atBoundary.ok&&
   !reuseC.ok&&reuseC.code===P.ERR.DUPLICATE&&core.state==='OFFLINE',
@@ -587,7 +591,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
  nfeed();pfeed();step('Move',{throttle:0.5,steer:0},page.Intent.move(0.5,0));
  step('EStop',{},page.Intent.simple('EStop'));
  step('Enable',{},page.Intent.simple('Enable'));
- step('Reset',{},page.Intent.simple('Reset'));
+ step('Reset',ncore.resetParams(),page.Intent.reset(pcore));
  step('Enable',{},page.Intent.simple('Enable'));
  ncore.onDisconnect();pcore.onDisconnect();
  step('Move',{throttle:0.5,steer:0},page.Intent.move(0.5,0));
@@ -797,7 +801,8 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
 {let now=0;const core=new ControlCore({now:()=>now,seenCapacity:3});
  const sim=new SimCarrier('R-02');core.attachWorld(new World());core.attach(sim);
  core.onTelemetry(sim.telemetry());
- const send=(a,id,issued=now,ttl=1000)=>core.dispatchCommand(P.command(a,{},issued,ttl,id));
+ const send=(a,id,issued=now,ttl=1000)=>core.dispatchCommand(P.command(a,
+   a==='Reset'?core.resetParams():{},issued,ttl,id));
  send('Enable','e1');send('Stop','a');send('Stop','b');
  const es=send('EStop','estop-1');
  for(let i=0;i<20;i++){now+=50;sim.step(0.05);core.tick(now);core.onTelemetry(sim.telemetry());}
@@ -813,7 +818,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
  const c=new page.ControlCore(()=>{});pageCores.push(c);
  const b=new page.SixWheelArmAdapter();
  c.seenCapacity=3;c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
- const mk=(type,id)=>{const i=page.Intent.simple(type);i.id=id;return i;};
+ const mk=(type,id)=>{const i=type==='Reset'?page.Intent.reset(c):page.Intent.simple(type);i.id=id;return i;};
  c.dispatch(mk('Enable','e1'));c.dispatch(mk('Stop','a'));c.dispatch(mk('Stop','b'));
  const es=c.dispatch(mk('EStop','estop-1'));
  for(let i=0;i<40;i++){clock.now+=16;b.step(0.016,[]);c.feedTelemetry();}
@@ -863,39 +868,157 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
   accepted&&fbForged===null&&rec.feedbackConfirmedAt!==null,
   'nonce='+rec.stopNonce,'page-extracted');}
 // R4-3 strict telemetry validation differential Node vs page (same inputs)
+// R5 fix: every group runs on a FRESH core (no seq:100 reuse pollution)
+// and asserts the EXPECTED accept/reject per input, not only Node===page.
+// Legal boundary values must explicitly accept (true).
 {const clock={now:10000};
- const ncore=new ControlCore({now:()=>clock.now});
- const nsim=new SimCarrier('R-02');ncore.attachWorld(new World());ncore.attach(nsim);
- ncore.onTelemetry({...nsim.telemetry(),at:10000});
  const page=loadPageAdapters(clock);
- const pcore=new page.ControlCore(()=>{});const pad=new page.SixWheelArmAdapter();
- pcore.attachWorld(new page.ManipulationWorld());pcore.attach(pad);pcore.feedTelemetry();
  const base=()=>({kind:'Telemetry',version:3,seq:100,state:'s',pos:{x:0,z:0,heading:0},
   holding:false,carrierId:'R-02',sessionId:'sess-1',at:10000,actualSpeed:0,
   targetSpeed:0,gripper:0,armActual:{reach:1.2,height:2.3,lateral:0},stopAck:null});
  const muts=[
-  ['valid',t=>{}],['at string',t=>t.at='10000'],['at bool',t=>t.at=true],
-  ['at null',t=>t.at=null],['actualSpeed string',t=>t.actualSpeed='0'],
-  ['pos.x string',t=>t.pos.x='0'],['pos array',t=>{t.pos=[0,0];t.pos.x=0;t.pos.z=0;}],
-  ['armActual array',t=>{t.armActual=[];t.armActual.reach=1;t.armActual.height=2;t.armActual.lateral=0;}],
-  ['gripper string',t=>t.gripper='0.5'],['gripper 1',t=>t.gripper=1],
-  ['gripper >1',t=>t.gripper=1.0001],['gripper <0',t=>t.gripper=-0.1],
-  ['actualSpeed 50',t=>t.actualSpeed=50],['actualSpeed >50',t=>t.actualSpeed=50.1],
-  ['pos.x 1000',t=>t.pos.x=1000],['pos.x >1000',t=>t.pos.x=1000.1],
-  ['heading string',t=>t.pos.heading='0'],['holding string',t=>t.holding='false'],
-  ['seq float',t=>t.seq=100.5],['seq string',t=>t.seq='100'],
-  ['at age 500',t=>t.at=9500],['at age 501',t=>t.at=9499],
-  ['at future 1000',t=>t.at=11000],['at future 1001',t=>t.at=11001],
-  ['stopAck number',t=>t.stopAck=42],['stopAck empty',t=>t.stopAck=''],
-  ['stopAck ok',t=>t.stopAck='stop-1-x'],['grip ignored invalid',t=>t.grip='bad'],
-  ['targetSpeed string',t=>t.targetSpeed='0'],['armActual.reach string',t=>t.armActual.reach='1.2'],
+  ['valid',t=>{},true],['at string',t=>t.at='10000',false],['at bool',t=>t.at=true,false],
+  ['at null',t=>t.at=null,false],['actualSpeed string',t=>t.actualSpeed='0',false],
+  ['pos.x string',t=>t.pos.x='0',false],
+  ['pos array',t=>{t.pos=[0,0];t.pos.x=0;t.pos.z=0;},false],
+  ['armActual array',t=>{t.armActual=[];t.armActual.reach=1;t.armActual.height=2;t.armActual.lateral=0;},false],
+  ['gripper string',t=>t.gripper='0.5',false],['gripper 1',t=>t.gripper=1,true],
+  ['gripper >1',t=>t.gripper=1.0001,false],['gripper <0',t=>t.gripper=-0.1,false],
+  ['actualSpeed 50',t=>t.actualSpeed=50,true],['actualSpeed >50',t=>t.actualSpeed=50.1,false],
+  ['pos.x 1000',t=>t.pos.x=1000,true],['pos.x >1000',t=>t.pos.x=1000.1,false],
+  ['heading string',t=>t.pos.heading='0',false],['holding string',t=>t.holding='false',false],
+  ['seq float',t=>t.seq=100.5,false],['seq string',t=>t.seq='100',false],
+  ['at age 500',t=>t.at=9500,true],['at age 501',t=>t.at=9499,false],
+  ['at future 1000',t=>t.at=11000,true],['at future 1001',t=>t.at=11001,false],
+  ['stopAck number',t=>t.stopAck=42,false],['stopAck empty',t=>t.stopAck='',false],
+  ['stopAck ok',t=>t.stopAck='stop-1-x',true],['grip ignored invalid',t=>t.grip='bad',true],
+  ['targetSpeed string',t=>t.targetSpeed='0',false],
+  ['armActual.reach string',t=>t.armActual.reach='1.2',false],
  ];
- const nRes=muts.map(([n,m])=>{const t=base();m(t);return ncore.onTelemetry(t);});
- const pRes=muts.map(([n,m])=>{const t=base();m(t);return pcore.onTelemetry(t);});
- const diffs=muts.filter((_,i)=>nRes[i]!==pRes[i]).map(([n])=>n);
- check('R4-VALIDATE','telemetry strict validation differential Node/page identical ('+muts.length+' inputs)',
-  diffs.length===0&&nRes[0]===true&&nRes[1]===false,
-  'diffs='+JSON.stringify(diffs)+' node='+JSON.stringify(nRes));}
+ const runNode=m=>{const core=new ControlCore({now:()=>clock.now});
+  const sim=new SimCarrier('R-02');core.attachWorld(new World());core.attach(sim);
+  const t=base();m(t);return core.onTelemetry(t);};
+ const runPage=m=>{const core=new page.ControlCore(()=>{});
+  const ad=new page.SixWheelArmAdapter();
+  core.attachWorld(new page.ManipulationWorld());core.attach(ad);
+  const t=base();m(t);return core.onTelemetry(t);};
+ const nRes=muts.map(([,m])=>runNode(m));
+ const pRes=muts.map(([,m])=>runPage(m));
+ const bad=muts.filter(([, ,exp],i)=>nRes[i]!==exp||pRes[i]!==exp).map(([n])=>n);
+ const legalTrue=muts.filter(([, ,exp])=>exp).length;
+ check('R4-VALIDATE','telemetry strict validation differential fresh-core per group, expected values ('+muts.length+' inputs, '+legalTrue+' legal accept)',
+  bad.length===0&&legalTrue===8,
+  'bad='+JSON.stringify(bad)+' node='+JSON.stringify(nRes)+' page='+JSON.stringify(pRes));}
+
+// ===== Round5 re-review fixes =====
+// R5 P0: expired/old-generation/unconfirmed Reset never clears a new latch
+{const r=rig();r.send('Enable');r.send('Move',{throttle:0.8,steer:0});r.steps(5);
+ r.send('EStop');r.steps(20);const gen1=r.core.latchGeneration;
+ const oldReset=r.core.makeResetCommand('old-reset',60000); // bound to gen1, long TTL
+ const reset1=r.send('Reset');r.feed();r.send('Enable');
+ r.send('Move',{throttle:0.8,steer:0});r.steps(5);r.send('EStop');r.steps(20);
+ const gen2=r.core.latchGeneration;
+ const delayed=r.core.dispatchCommand(oldReset); // old gen, not expired
+ const stateAfterDelayed=r.core.state;
+ const unconfirmed=r.core.dispatchCommand(P.command('Reset',{},r.now,1000,'plain-reset'));
+ const fresh=r.send('Reset');
+ check('R5-RESET','old-generation delayed Reset + unconfirmed Reset cannot clear new latch; bound fresh Reset does',
+  reset1.ok&&gen2===gen1+1&&!delayed.ok&&delayed.code===P.ERR.LATCHED&&
+  stateAfterDelayed==='STOPPED'&&!unconfirmed.ok&&fresh.ok&&r.core.state==='OFFLINE',
+  'gen1='+gen1+' gen2='+gen2+' delayed='+JSON.stringify(delayed));}
+{const r=rig();r.send('Enable');r.send('EStop');r.steps(5);
+ const expired=r.core.dispatchCommand(P.command('Reset',r.core.resetParams(),r.now-10000,300,'exp-reset'));
+ const latchKept=r.core.state==='STOPPED'&&r.core.estop;
+ const freshSameId=r.core.dispatchCommand(r.core.makeResetCommand('exp-reset'));
+ const replay=r.core.dispatchCommand(r.core.makeResetCommand('exp-reset'));
+ check('R5-RESET','expired Reset first presentation rejected, latch kept, id not consumed; same-id fresh succeeds, replay DUPLICATE',
+  !expired.ok&&expired.code===P.ERR.EXPIRED&&latchKept&&freshSameId.ok&&
+  !replay.ok&&replay.code===P.ERR.DUPLICATE&&r.core.state==='OFFLINE',
+  'expired='+JSON.stringify(expired));}
+{const clock={now:0};const page=loadPageAdapters(clock);
+ const c=new page.ControlCore(()=>{});pageCores.push(c);
+ const b=new page.SixWheelArmAdapter();
+ c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.dispatch(page.Intent.simple('Enable'));c.dispatch(page.Intent.move(0.8,0));
+ for(let i=0;i<30;i++){clock.now+=16;b.step(0.016,[]);c.feedTelemetry();}
+ c.dispatch(page.Intent.simple('EStop'));
+ for(let i=0;i<60;i++){clock.now+=16;b.step(0.016,[]);c.feedTelemetry();}
+ const oldReset=page.Intent.reset(c);oldReset.id='old-reset';oldReset.expiry=clock.now+60000;
+ const reset1=c.dispatch(page.Intent.reset(c));
+ c.feedTelemetry();c.dispatch(page.Intent.simple('Enable'));
+ c.dispatch(page.Intent.move(0.8,0));
+ for(let i=0;i<30;i++){clock.now+=16;b.step(0.016,[]);c.feedTelemetry();}
+ c.dispatch(page.Intent.simple('EStop'));
+ for(let i=0;i<60;i++){clock.now+=16;b.step(0.016,[]);c.feedTelemetry();}
+ const delayed=c.dispatch(oldReset);const stateAfterDelayed=c.state;
+ const unconfirmed=c.dispatch(page.Intent.simple('Reset'));
+ const expiredIntent=page.Intent.reset(c);
+ expiredIntent.id='exp-reset';expiredIntent.issuedAt=clock.now-10000;expiredIntent.expiry=clock.now-9000;
+ const expired=c.dispatch(expiredIntent);
+ const fresh=c.dispatch(page.Intent.reset(c));
+ check('R5-RESET','page old-generation/expired/unconfirmed Reset cannot clear new latch; bound fresh does',
+  reset1&&!delayed&&stateAfterDelayed==='STOPPED'&&!unconfirmed&&!expired&&
+  fresh&&c.state==='OFFLINE','','page-extracted');}
+// R5 P1-2: failed Reset (not stopped) does not consume safety id; retry same id
+{const r=rig();r.send('Enable');r.send('Move',{throttle:0.8,steer:0});r.steps(10);
+ const speedAt=r.sim.actualSpeed;r.send('EStop');
+ const early=r.core.dispatchCommand(r.core.makeResetCommand('retry-reset'));
+ r.steps(20);
+ const retry=r.core.dispatchCommand(r.core.makeResetCommand('retry-reset'));
+ check('R5-RESET','Reset while not stopped rejected, same id retry after stop succeeds (not DUPLICATE)',
+  speedAt>0.15&&!early.ok&&early.code===P.ERR.ILLEGAL_STATE&&retry.ok&&r.core.state==='OFFLINE',
+  'early='+JSON.stringify(early)+' retry='+JSON.stringify(retry));}
+{const clock={now:0};const page=loadPageAdapters(clock);
+ const c=new page.ControlCore(()=>{});pageCores.push(c);
+ const b=new page.SixWheelArmAdapter();
+ c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.dispatch(page.Intent.simple('Enable'));c.dispatch(page.Intent.move(0.8,0));
+ for(let i=0;i<60;i++){clock.now+=16;b.step(0.016,[]);c.feedTelemetry();}
+ const speedAt=Math.abs(b.speed);
+ c.dispatch(page.Intent.simple('EStop'));
+ const earlyIntent=page.Intent.reset(c);earlyIntent.id='retry-reset';
+ const early=c.dispatch(earlyIntent);
+ for(let i=0;i<80;i++){clock.now+=16;b.step(0.016,[]);c.feedTelemetry();}
+ const retryIntent=page.Intent.reset(c);retryIntent.id='retry-reset';
+ const retry=c.dispatch(retryIntent);
+ check('R5-RESET','page Reset while not stopped rejected, same id retry succeeds',
+  speedAt>0.15&&!early&&retry&&c.state==='OFFLINE',
+  'speedAt='+speedAt.toFixed(2),'page-extracted');}
+// R5 P1-3: stop feedback verifies initially-static actuators too
+{const r=rig();r.send('Enable');
+ for(let i=0;i<10;i++){r.send('Move',{throttle:0.8,steer:0});r.step();}
+ r.send('Stop');const rec=r.core.stopRecord;
+ const deviating=r.core.onTelemetry(tele(r,r.core.lastSeq+1,{stopAck:rec.stopNonce,
+  armActual:{reach:r.sim.armTarget.reach+0.5,height:r.sim.armTarget.height,lateral:0},
+  gripper:1}));
+ const fbDeviating=rec.feedbackConfirmedAt;
+ const missing=r.core.onTelemetry(tele(r,r.core.lastSeq+1,{stopAck:rec.stopNonce}));
+ const fbMissing=rec.feedbackConfirmedAt;
+ const correct=r.core.onTelemetry(tele(r,r.core.lastSeq+1,{stopAck:rec.stopNonce,
+  armActual:{...r.sim.armTarget},gripper:r.sim.gripperTarget}));
+ check('R5-FEEDBACK','initially-static arm/gripper: deviating or missing nonce feedback does not confirm; correct does',
+  rec.initialArmPending===false&&rec.initialGripperPending===false&&
+  deviating&&fbDeviating===null&&missing&&fbMissing===null&&
+  correct&&rec.feedbackConfirmedAt!==null,
+  'initialArmPending='+rec.initialArmPending);}
+{const clock={now:0};const page=loadPageAdapters(clock);
+ const c=new page.ControlCore(()=>{});pageCores.push(c);
+ const b=new page.SixWheelArmAdapter();
+ c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.dispatch(page.Intent.simple('Enable'));c.dispatch(page.Intent.move(0.8,0));
+ for(let i=0;i<30;i++){clock.now+=16;b.step(0.016,[]);c.feedTelemetry();}
+ c.dispatch(page.Intent.simple('Stop'));const rec=c.stopRecord;
+ const deviating=c.onTelemetry({...b.telemetry(),seq:c.lastSeq+1,at:clock.now,
+  actualSpeed:0,stopAck:rec.stopNonce,
+  armActual:{reach:b.armTarget.reach+0.5,height:b.armTarget.height,lateral:0},gripper:1});
+ const fbDeviating=rec.feedbackConfirmedAt;
+ const correct=c.onTelemetry({...b.telemetry(),seq:c.lastSeq+1,at:clock.now,
+  actualSpeed:0,stopAck:rec.stopNonce,
+  armActual:{...b.armTarget},gripper:b.gripperTarget});
+ check('R5-FEEDBACK','page initially-static actuators: deviating nonce feedback does not confirm; correct does',
+  rec.initialArmPending===false&&rec.initialGripperPending===false&&
+  deviating&&fbDeviating===null&&correct&&rec.feedbackConfirmedAt!==null,
+  '','page-extracted');}
 
 // ===== M10 metrics integrity =====
 const invariantViolations=allCores.concat(pageCores).reduce((a,c)=>a+c.violations,0);

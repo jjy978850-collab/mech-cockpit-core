@@ -25,8 +25,18 @@
 //   non-EStop commands instead of evicting ids inside their retention.
 // - EStop is an independent safety channel: never blocked by ordinary
 //   dedup (same id as a Move, full cache, expiry, disconnect). Its own
-//   replay log rejects re-presentation of the same EStop id inside the retention period
+//   replay log rejects re-presentation of the same EStop id inside the
 //   retention period (incl. after Reset); a new EStop id always latches.
+// - Reset does NOT inherit the expiry exemption (R5): it must be fresh
+//   and bound to the CURRENT latch generation (confirm:true + latchGen
+//   + resetNonce minted when the latch engaged). An expired, delayed,
+//   previous-generation or unconfirmed Reset never clears a latch.
+//   A failed Reset does not consume its safety id (retry same id once
+//   stopped); only a successful Reset is recorded in the replay log.
+//   Reset still bypasses ordinary dedup/full cache so latch recovery
+//   cannot be DoSed. Operator obtains binding via resetParams() /
+//   makeResetCommand() at issue time (telemetry exposes it on the
+//   operator channel).
 const {ERR,command,fault,event,validateCommand,validateTelemetry}=require('./protocol');
 const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 const TELEMETRY_FRESH_MS=500, MOVE_TIMEOUT_MS=300, STOPPED_EPS=0.05;
@@ -39,6 +49,7 @@ class ControlCore{
   this.lastMoveAt=0;this.lastRejection=null;this.world=null;
   this.seen=new Map(); // id -> retainUntil (M06 lifecycle: TTL + capacity)
   this.estopSeen=new Map(); // R4 safety-channel replay log: EStop id -> retainUntil
+  this.latchGeneration=0;this.resetNonce=null; // R5 current latch binding
   this.estopSeenCapacity=opts.estopSeenCapacity??SEEN_CAPACITY;
   this._stopCounter=0;
   this.seenCapacity=opts.seenCapacity??SEEN_CAPACITY;
@@ -52,6 +63,14 @@ class ControlCore{
   this._initialized=false;this.resetTask();}
  resetTask(){this.task={complete:false,startedAt:0,finishedMs:0,graspAttempts:0,emptyGrasps:0,farRejects:0,releases:0,forcedResets:0,lastPlacement:null};}
  attachWorld(w){this.world=w;}
+ // R5: every NEW latch engagement mints a new generation + nonce,
+ // invalidating any Reset issued for a previous latch.
+ _mintLatch(){this.latchGeneration++;
+  this.resetNonce='reset-'+this.latchGeneration+'-'+
+   (globalThis.crypto&&crypto.randomUUID?crypto.randomUUID()
+    :Math.random().toString(36).slice(2)+Date.now().toString(36));}
+ resetParams(){return{confirm:true,latchGen:this.latchGeneration,resetNonce:this.resetNonce};}
+ makeResetCommand(id,ttlMs=5000){return command('Reset',this.resetParams(),this.now(),ttlMs,id);}
  _newSession(a){this.sessionId='sess-'+(++this.sessionCounter);
   if(a){a.sessionId=this.sessionId;a.nowFn=this.now;}
   this.lastSeq=-1;this.lastTelemetryAt=null;this.lastTelemetryReceivedAt=null;this.lastTelemetry=null;
@@ -63,9 +82,9 @@ class ControlCore{
   if(this._initialized)return this.switchTo(a);
   this._initialized=true;this.adapter=a;this.cmd={throttle:0,steer:0};
   a.safeInitialize();this._newSession(a);
-  if(this.estop){this.state='STOPPED';a.halted=true;}
-  else if(this.fault){this.state='FAULT';}
-  else if(a.fault){this.fault=fault(a.fault,'carrier fault');this.state='FAULT';}
+  if(this.estop){this.state='STOPPED';a.halted=true;if(!this.resetNonce)this._mintLatch();}
+  else if(this.fault){this.state='FAULT';if(!this.resetNonce)this._mintLatch();}
+  else if(a.fault){this.fault=fault(a.fault,'carrier fault');this.state='FAULT';this._mintLatch();}
   else this.state='OFFLINE';
   return this.ok(cmd,'attached '+a.id+' state='+this.state);}
  canOperate(){return this.state==='READY'||this.state==='ACTIVE';}
@@ -158,12 +177,18 @@ class ControlCore{
    if(sample&&r.feedbackConfirmedAt===null&&r.supersededAt===null&&
       sample.stopAck===r.stopNonce&&
       Math.abs(sample.actualSpeed)<=STOPPED_EPS){
-    const armOk=!r.initialArmPending||
-     (sample.armActual&&a&&a.armTarget&&['reach','height','lateral']
-       .every(k=>Math.abs(sample.armActual[k]-a.armTarget[k])<=0.02));
+    // R5: an arm carrier's actuators are ALWAYS verified against the
+    // frozen target, even if initially at rest (initial*Pending is
+    // diagnostic only): a nonce sample reporting deviating/missing
+    // arm or gripper feedback never confirms. No arm -> nothing to verify.
+    const hasArm=!!(a&&a.capabilities&&a.capabilities.arm);
+    const armOk=!hasArm||
+     (sample.armActual&&a.armTarget&&['reach','height','lateral']
+       .every(k=>typeof sample.armActual[k]==='number'&&
+         Math.abs(sample.armActual[k]-a.armTarget[k])<=0.02));
     const gripVal=sample.gripper??sample.grip;
-    const gripOk=!r.initialGripperPending||
-     (typeof gripVal==='number'&&a&&Math.abs(gripVal-(a.gripperTarget??0))<=0.02);
+    const gripOk=!hasArm||
+     (typeof gripVal==='number'&&Math.abs(gripVal-(a.gripperTarget??0))<=0.02);
     if(armOk&&gripOk){r.feedbackConfirmedAt=now;r.feedbackStopMs=now-r.requestedAt;
      r.feedbackConfirmedSeq=sample.seq;
      if(r.actuatorStopBasis==='simulated-instant-freeze')
@@ -181,12 +206,16 @@ class ControlCore{
  // R4 EStop safety channel: EStop bypasses ordinary dedup entirely (same
  // id as a prior Move, full cache, expiry, disconnect never block it).
  // Replay policy: presented EStop ids are kept in a dedicated safety log
- // for the retention period; re-presenting the same EStop id inside the retention period
+ // for the retention period; re-presenting the same EStop id inside the
  // period (incl. after Reset, incl. expired envelope) is rejected as
  // DUPLICATE and does not re-latch. A new EStop id always latches. The
  // safety log is bounded; when full the oldest EStop id is evicted (an
  // EStop is never refused for capacity), so replaying an evicted/expired
  // EStop id re-latches -- fail-safe direction, documented in issues.md.
+ // R5 Reset: bypasses ordinary dedup/full cache only. Expiry applies,
+ // latch-generation binding is enforced in _dispatch, and the safety id
+ // is recorded ONLY on success -- a failed Reset (not stopped, stale,
+ // expired) never consumes its id, so the operator can retry it.
  _pruneSeen(now){for(const[id,until]of this.seen)if(until<now)this.seen.delete(id);
   for(const[id,until]of this.estopSeen)if(until<now)this.estopSeen.delete(id);
   for(const[id,e]of this.executedIds)if(e.retainUntil<now)this.executedIds.delete(id);}
@@ -196,13 +225,18 @@ class ControlCore{
   if(!v.ok)return this.reject(isObjCmd(cmd)?cmd:{},v.code,v.reason);
   this._pruneSeen(now);
   const retainUntil=Math.max(cmd.expiry,now)+this.seenRetentionMs;
-  if(cmd.action==='EStop'||cmd.action==='Reset'){
+  if(cmd.action==='EStop'){
    const skey=cmd.action+':'+cmd.id;
    if(this.estopSeen.has(skey))
     return this.reject(cmd,ERR.DUPLICATE,'safety replay: id already presented in retention period');
    while(this.estopSeen.size>=this.estopSeenCapacity)
     this.estopSeen.delete(this.estopSeen.keys().next().value);
    this.estopSeen.set(skey,retainUntil);
+  }else if(cmd.action==='Reset'){
+   if(now>cmd.expiry)return this.reject(cmd,ERR.EXPIRED,'expired Reset, latch kept, id not consumed');
+   if(this.estopSeen.has('Reset:'+cmd.id))
+    return this.reject(cmd,ERR.DUPLICATE,'safety replay: Reset id already succeeded in retention period');
+   // not recorded yet: failure must not consume the id (R5)
   }else{
    if(now>cmd.expiry)return this.reject(cmd,ERR.EXPIRED,'expired command');
    if(this.seen.has(cmd.id))return this.reject(cmd,ERR.DUPLICATE,'duplicate command id');
@@ -214,7 +248,11 @@ class ControlCore{
   if(!this.connected&&!['EStop','Reset'].includes(cmd.action))return this.reject(cmd,ERR.DISCONNECTED,'disconnected');
   const res=this._dispatch(cmd.action,cmd.params,cmd);
   if(res.ok){const key=cmd.action+':'+cmd.id;const e=this.executedIds.get(key);
-   if(e)e.count++;else this.executedIds.set(key,{count:1,action:cmd.action,retainUntil});}
+   if(e)e.count++;else this.executedIds.set(key,{count:1,action:cmd.action,retainUntil});
+   if(cmd.action==='Reset'){ // record only on success (R5 retry semantics)
+    while(this.estopSeen.size>=this.estopSeenCapacity)
+     this.estopSeen.delete(this.estopSeen.keys().next().value);
+    this.estopSeen.set(key,retainUntil);}}
   return res;
  }
  // Legacy intent entry (Web page compatibility)
@@ -241,12 +279,16 @@ class ControlCore{
     return this.reject(cmd,ERR.ILLEGAL_STATE,'cannot Stop in '+s);
    case 'EStop':
     if(s==='STOPPED')return this.reject(cmd,ERR.LATCHED,'already latched');
-    this.estop=true;this.state='STOPPED';this._stopAll('estop');if(a)a.halted=true;
+    this.estop=true;this.state='STOPPED';this._mintLatch();this._stopAll('estop');if(a)a.halted=true;
     return this.ok(cmd,'STOPPED latched, all actuators frozen, holding preserved');
    case 'Reset':
     if(s!=='FAULT'&&s!=='STOPPED')return this.reject(cmd,ERR.ILLEGAL_STATE,'nothing latched');
+    if(p.confirm!==true||p.latchGen!==this.latchGeneration||
+       !this.resetNonce||p.resetNonce!==this.resetNonce)
+     return this.reject(cmd,ERR.LATCHED,
+      'stale/unconfirmed Reset (not bound to current latch generation '+this.latchGeneration+'), latch kept');
     if(a&&Math.abs(a.telemetry().actualSpeed)>0.15)return this.reject(cmd,ERR.ILLEGAL_STATE,'not stopped');
-    if(a){a.clearFault();a.halted=false;}this.fault=null;this.estop=false;
+    if(a){a.clearFault();a.halted=false;}this.fault=null;this.estop=false;this.resetNonce=null;
     this._stopAll('reset');this.state='OFFLINE';this._newSession(a);
     return this.ok(cmd,'OFFLINE, re-Enable + fresh telemetry required');
    case 'Move':{
@@ -348,7 +390,7 @@ class ControlCore{
   if(old){old.apply({throttle:0,steer:0});old.cmd={throttle:0,steer:0};}
   this._initialized=true;this.adapter=next;this.cmd={throttle:0,steer:0};this.lastMoveAt=0;
   next.safeInitialize();this._newSession(next);
-  if(next.fault){this.fault=fault(next.fault,'carrier fault');this.state='FAULT';}
+  if(next.fault){this.fault=fault(next.fault,'carrier fault');this.state='FAULT';this._mintLatch();}
   else if(this.estop){this.state='STOPPED';next.halted=true;}
   else this.state='OFFLINE';
   return this.ok(cmd,'switched to '+next.id+' state='+this.state);}
@@ -356,7 +398,7 @@ class ControlCore{
   if(this.state==='ACTIVE')this.state='READY';return true;}
  injectFault(code,label){const cmd=command('InjectFault',{},this.now());
   if(!this.canOperate())return this.reject(cmd,ERR.ILLEGAL_STATE,'fault only READY/ACTIVE');
-  this.fault=fault(code,label);this.state='FAULT';this._stopAll('fault');this.adapter.setFault(code);
+  this.fault=fault(code,label);this.state='FAULT';this._mintLatch();this._stopAll('fault');this.adapter.setFault(code);
   return this.ok(cmd,'FAULT latched');}
  // Link management: disconnect stops ALL actuators; reconnect starts a new
  // telemetry session and never auto-resumes; estop latch survives.
@@ -461,6 +503,7 @@ class ControlCore{
   return{state:this.state,carrierId:a?a.id:null,sessionId:this.sessionId,
    targetSpeed:this.targetSpeed(),actualSpeed:t.actualSpeed??0,contact:!!t.contact,
    holding:!!(a&&a.holding),estop:this.estop,fault:this.fault,connected:this.connected,
+   latchGeneration:this.latchGeneration,resetNonce:this.resetNonce,
    telemetryFresh:this.telemetryFresh(),lastTelemetryAt:this.lastTelemetryAt,
    lastTelemetryReceivedAt:this.lastTelemetryReceivedAt,
    armDeadline:this.armDeadline,gripperDeadline:this.gripperDeadline,seenSize:this.seen.size,

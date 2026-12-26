@@ -25,7 +25,8 @@ const isObj=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const fin=(v,a,b)=>typeof v==='number'&&Number.isFinite(v)&&v>=a&&v<=b;
 function bad(reason){return{ok:false,code:ERR.INVALID,reason};}
 // Returns {ok:true} or {ok:false,code,reason}. Expiry staleness is NOT checked
-// here (core handles it, EStop exempt); structural expiry sanity is.
+// here (core handles it, EStop only exempt -- Reset is NOT expiry-exempt);
+// structural expiry sanity is.
 function validateCommand(cmd,now){
  if(!isObj(cmd))return bad('command not an object');
  if(cmd.kind!=='Command')return bad('kind must be Command');
@@ -58,6 +59,15 @@ function validateCommand(cmd,now){
    break;
   case 'ResetTask':
    if(p.force!==undefined&&typeof p.force!=='boolean')return bad('force must be boolean');
+   break;
+  case 'Reset':
+   // R5 latch binding fields: types checked here; core requires
+   // confirm:true + current latchGen + current resetNonce to clear.
+   if(p.confirm!==undefined&&typeof p.confirm!=='boolean')return bad('confirm must be boolean');
+   if(p.latchGen!==undefined&&(!Number.isInteger(p.latchGen)||p.latchGen<0))return bad('latchGen must be non-negative integer');
+   if(p.resetNonce!==undefined&&p.resetNonce!==null&&
+      (typeof p.resetNonce!=='string'||!p.resetNonce||p.resetNonce.length>128))
+    return bad('resetNonce must be non-empty string <=128 or null');
    break;
   case 'ForceResetTask':
    if(p.confirm!==true)return bad('ForceResetTask requires confirm:true');

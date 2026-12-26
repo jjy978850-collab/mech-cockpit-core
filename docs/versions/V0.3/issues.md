@@ -13,9 +13,19 @@ Remaining / pending:
   action+params vs page type+fields), stop decel model. Safety gates,
   dedup, telemetry permit, stop records, invariants and task judgement
   are tested consistent (R3-CONSIST).
-- EStop/Reset safety channel (R4): bypass ordinary dedup; replay log
-  (action:id, retention period, bounded) rejects re-presentation incl.
-  after Reset. Evicted/expired EStop id replay re-latches (fail-safe).
+- EStop safety channel (R4): bypass ordinary dedup/expiry/disconnect;
+  replay log (action:id, retention period, bounded) rejects
+  re-presentation incl. after Reset. Evicted/expired EStop id replay
+  re-latches (fail-safe).
+- Reset (R5): does NOT inherit expiry exemption. Must be fresh and
+  bound to the current latch generation (confirm:true + latchGen +
+  resetNonce minted per latch engagement; operator reads binding via
+  resetParams()/makeResetCommand() or page Intent.reset(core) at issue
+  time). Expired/delayed/previous-generation/unconfirmed Reset never
+  clears a latch. Failed Reset does not consume its safety id (same-id
+  retry after stopping works); successful Reset replay is DUPLICATE.
+  Reset still bypasses ordinary dedup/full cache and disconnect so
+  latch recovery cannot be DoSed; expiry+binding still enforced.
 - Stop history is a bounded mutable diagnostic history (64, oldest
   evicted, in-place updates), not an immutable/audit ledger.
-- Independent re-review of round4 fixed source pending.
+- Independent re-review of round5 fixed source pending.

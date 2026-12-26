@@ -462,7 +462,11 @@ var Intent = {
   armTarget: function(t){ return _intent("SetArmTarget",1000,
     {target:{reach:t.reach, height:t.height, lateral:t.lateral}}); },
   gripper: function(action){ return _intent("Gripper",1000,{action:action}); },
-  forceResetTask: function(){ return _intent("ForceResetTask",1000,{confirm:true}); }
+  forceResetTask: function(){ return _intent("ForceResetTask",1000,{confirm:true}); },
+  /* R5 复位必须绑定当前锁存代际：confirm + latchGen + resetNonce，
+     在发出时刻从中枢读取；旧代际/过期/未确认 Reset 绝不解新锁存。 */
+  reset: function(core){ return _intent("Reset",5000,
+    {confirm:true,latchGen:core.latchGeneration,resetNonce:core.resetNonce}); }
 };
 /* V0.2 作业世界：方块 / 作业区 / 放置区。属于环境，不属于某个载体；
    中枢用它做抓取与放置判定，适配器只报告末端与夹爪实测。 */
@@ -506,6 +510,7 @@ function ControlCore(onEvent){
   this.connected=true;
   this.seen=new Map(); this.seenCapacity=4096; this.seenRetentionMs=60000;
   this.estopSeen=new Map(); this.estopSeenCapacity=4096; this._stopCounter=0;
+  this.latchGeneration=0; this.resetNonce=null; /* R5 当前锁存绑定 */
   this.executedIds=new Map();
   this.armDeadline=0; this.gripperDeadline=0;
   this.stopRecord=null; this.stopHistory=[];
@@ -513,6 +518,13 @@ function ControlCore(onEvent){
   this.lastInvariantBreaches=[]; this.invariantBreachLog=[];
   this._resetTaskStats();
 }
+/* R5：每次新锁存生成新代际+nonce，旧 Reset 绑定随即失效。 */
+ControlCore.prototype._mintLatch=function(){
+  this.latchGeneration++;
+  this.resetNonce="reset-"+this.latchGeneration+"-"+
+    ((globalThis.crypto&&crypto.randomUUID)?crypto.randomUUID()
+     :Math.random().toString(36).slice(2)+Date.now().toString(36));
+};
 ControlCore.prototype._resetTaskStats=function(){
   this.task={complete:false, startedAt:0, finishedMs:0,
     graspAttempts:0, emptyGrasps:0, farRejects:0, releases:0, forcedResets:0,
@@ -584,9 +596,9 @@ ControlCore.prototype.attach = function(adapter){
   this.adapter = adapter;
   this.cmd = {throttle:0, steer:0}; this.lastMoveAt = 0;
   adapter.safeInitialize(); this._newSession(adapter);
-  if(this.estop){ this.state="STOPPED"; adapter.halted=true; }
-  else if(this.fault){ this.state="FAULT"; }
-  else if(adapter.fault){ this.fault={code:adapter.fault,label:"载体自带故障"}; this.state="FAULT"; }
+  if(this.estop){ this.state="STOPPED"; adapter.halted=true; if(!this.resetNonce) this._mintLatch(); }
+  else if(this.fault){ this.state="FAULT"; if(!this.resetNonce) this._mintLatch(); }
+  else if(adapter.fault){ this.fault={code:adapter.fault,label:"载体自带故障"}; this.state="FAULT"; this._mintLatch(); }
   else this.state = "OFFLINE";
   return true;
 };
@@ -697,13 +709,19 @@ ControlCore.prototype._checkActualStop=function(sample){
     if(sample&&r.feedbackConfirmedAt===null&&r.supersededAt===null&&
        sample.stopAck===r.stopNonce&&
        Math.abs(sample.actualSpeed)<=0.05){
-      var armOk=!r.initialArmPending||(sample.armActual&&a&&a.armTarget&&
+      /* R5：有臂载体无论初始是否静止都验实际反馈（initial*Pending
+         仅诊断）；nonce 样本臂/夹爪偏离或缺失绝不确认。无臂不验。 */
+      var hasArm=!!(a&&a.capabilities&&a.capabilities.arm);
+      var armOk=!hasArm||(sample.armActual&&a.armTarget&&
+        typeof sample.armActual.reach==="number"&&
         Math.abs(sample.armActual.reach-a.armTarget.reach)<=0.02&&
+        typeof sample.armActual.height==="number"&&
         Math.abs(sample.armActual.height-a.armTarget.height)<=0.02&&
+        typeof sample.armActual.lateral==="number"&&
         Math.abs(sample.armActual.lateral-a.armTarget.lateral)<=0.02);
       var gv=(sample.gripper!==undefined?sample.gripper:sample.grip);
-      var gripOk=!r.initialGripperPending||
-        (typeof gv==="number"&&a&&Math.abs(gv-(a.gripperTarget||0))<=0.02);
+      var gripOk=!hasArm||
+        (typeof gv==="number"&&Math.abs(gv-(a.gripperTarget||0))<=0.02);
       if(armOk&&gripOk){
         r.feedbackConfirmedAt=now; r.feedbackStopMs=now-r.requestedAt;
         r.feedbackConfirmedSeq=sample.seq;
@@ -821,6 +839,13 @@ ControlCore.prototype._validateIntent=function(intent){
   if(intent.type==="SetArmPose"&&(typeof intent.pose!=="string"||!intent.pose||intent.pose.length>32)) return "pose 非法";
   if(intent.type==="Gripper"&&intent.action!=="close"&&intent.action!=="open") return "夹爪动作非法";
   if(intent.type==="ResetTask"&&intent.force!==undefined&&typeof intent.force!=="boolean") return "force 必须为 boolean";
+  if(intent.type==="Reset"){
+    if(intent.confirm!==undefined&&typeof intent.confirm!=="boolean") return "confirm 必须为 boolean";
+    if(intent.latchGen!==undefined&&(!Number.isInteger(intent.latchGen)||intent.latchGen<0)) return "latchGen 非法";
+    if(intent.resetNonce!==undefined&&intent.resetNonce!==null&&
+       (typeof intent.resetNonce!=="string"||!intent.resetNonce||intent.resetNonce.length>128))
+      return "resetNonce 非法";
+  }
   if(intent.type==="ForceResetTask"&&intent.confirm!==true) return "ForceResetTask 需要 confirm:true";
   return null;
 };
@@ -833,19 +858,27 @@ ControlCore.prototype.dispatch = function(intent){
   for(var e2 of this.estopSeen) if(e2[1]<nowMs) this.estopSeen.delete(e2[0]);
   for(var x of this.executedIds) if(x[1].retainUntil<nowMs) this.executedIds.delete(x[0]);
   var retainUntil=Math.max(intent.expiry,nowMs)+this.seenRetentionMs;
-  /* R4 安全通道：EStop/Reset 不受普通去重拦截（与 Move 同 id、缓存
-     满、过期、断连均不阻断；满缓存也不能堵死锁存恢复）。重放策略：
-     安全 id（action:id）记入专用安全日志，保留窗内重放（含复位后
-     急停、过期信封）拒绝且不重新锁存/清除；新 id 永远生效。安全
-     日志有界，满时淘汰最旧安全 id（安全指令永不因容量被拒），
-     被淘汰/过期急停 id 重放会重新锁存（失效安全方向）。 */
-  if(intent.type==="EStop"||intent.type==="Reset"){
+  /* R4 安全通道：EStop 不受普通去重拦截（与 Move 同 id、缓存满、
+     过期、断连均不阻断）。重放策略：安全 id（action:id）记入专用
+     安全日志，保留窗内重放（含复位后急停、过期信封）拒绝且不重新
+     锁存；新 id 永远生效。安全日志有界，满时淘汰最旧安全 id（安全
+     指令永不因容量被拒），被淘汰/过期急停 id 重放会重新锁存
+     （失效安全方向）。
+     R5 Reset：只豁免普通去重/满缓存（锁存恢复不可被堵死），不豁免
+     过期，且必须绑定当前锁存代际（_dispatchSwitch 校验）；失败不
+     消费安全 id（停稳后同 id 可重试），成功才记入安全日志。 */
+  if(intent.type==="EStop"){
     var skey=intent.type+":"+intent.id;
     if(this.estopSeen.has(skey))
       return this.reject(intent,"安全指令重放拒绝：该 id 已在保留窗内呈现过");
     while(this.estopSeen.size>=this.estopSeenCapacity)
       this.estopSeen.delete(this.estopSeen.keys().next().value);
     this.estopSeen.set(skey,retainUntil);
+  }else if(intent.type==="Reset"){
+    if(nowMs>intent.expiry)
+      return this.reject(intent,"Reset 已过期，锁存保持，id 未消费");
+    if(this.estopSeen.has("Reset:"+intent.id))
+      return this.reject(intent,"安全指令重放拒绝：该 Reset id 已成功执行过");
   }else{
     /* 过期先于去重写入：过期指令不消费 id，可同 id 重发 */
     if(nowMs>intent.expiry)
@@ -864,6 +897,11 @@ ControlCore.prototype.dispatch = function(intent){
     var ex=this.executedIds.get(key);
     if(ex) ex.count++;
     else this.executedIds.set(key,{count:1,action:intent.type,retainUntil:retainUntil});
+    if(intent.type==="Reset"){ /* 成功才记安全日志（R5 重试语义） */
+      while(this.estopSeen.size>=this.estopSeenCapacity)
+        this.estopSeen.delete(this.estopSeen.keys().next().value);
+      this.estopSeen.set(key,retainUntil);
+    }
   }
   return res;
 };
@@ -891,16 +929,20 @@ ControlCore.prototype._dispatchSwitch = function(intent){
       return this.reject(intent,"非法转换："+s+" 不能 Stop"+(s==="OFFLINE"?"（未启动）":"（锁存保持，先复位）"));
     case "EStop":
       if(s==="STOPPED") return this.reject(intent,"急停已锁存，无需重复触发");
-      this.estop=true; this.state="STOPPED"; this._stopAll("estop");
+      this.estop=true; this.state="STOPPED"; this._mintLatch(); this._stopAll("estop");
       if(this.adapter) this.adapter.halted=true;   // 全停：驱动+机械臂+夹爪一起冻结，持有不脱落
       this.emit("rej","⛔ E-STOP 急停全停锁存 → STOPPED（驱动/机械臂/夹爪全冻结，持有保持；普通指令/切换/Disable 均不可绕过）"); return true;
     case "Reset":
       if(s!=="FAULT" && s!=="STOPPED")
         return this.reject(intent,"非法转换："+s+" 无锁存可复位（仅 FAULT/STOPPED→OFFLINE）");
+      if(intent.confirm!==true||intent.latchGen!==this.latchGeneration||
+         !this.resetNonce||intent.resetNonce!==this.resetNonce)
+        return this.reject(intent,"过期/旧代际/未确认 Reset 拒绝：未绑定当前锁存代际 "+
+          this.latchGeneration+"，锁存保持");
       if(Math.abs(this.adapter.telemetry().actualSpeed) > 0.15)
-        return this.reject(intent,"载体未停稳（实际速度 "+this.adapter.telemetry().actualSpeed.toFixed(2)+" m/s），拒绝复位");
+        return this.reject(intent,"载体未停稳（实际速度 "+this.adapter.telemetry().actualSpeed.toFixed(2)+" m/s），拒绝复位（id 未消费，停稳后可同 id 重试）");
       this.adapter.clearFault(); this.adapter.halted=false;
-      this.fault=null; this.estop=false;
+      this.fault=null; this.estop=false; this.resetNonce=null;
       this._stopAll("reset"); this.state="OFFLINE";
       this._newSession(this.adapter);
       this.emit("sys","复位完成 → OFFLINE（须重新 Enable 才能操作）"); return true;
@@ -1147,7 +1189,7 @@ ControlCore.prototype.switchTo = function(next){
   next.safeInitialize(); this._newSession(next); this._freezeActuators();
   if(next.fault){
     this.fault={code:next.fault,label:"载体自带故障，未清除"};
-    this.state="FAULT";
+    this.state="FAULT"; this._mintLatch();
     this.emit("rej","载体切换 → "+next.id+"，但其故障 "+next.fault+" 未清除 → FAULT 锁存");
   }else if(this.estop){
     this.state="STOPPED";
@@ -1171,7 +1213,7 @@ ControlCore.prototype.injectFault = function(code,label){
   var intent={type:"InjectFault"};
   if(this.state!=="READY" && this.state!=="ACTIVE")
     return this.reject(intent,"状态 "+this.state+" 不能注入故障（仅 READY/ACTIVE）");
-  this.fault={code:code,label:label}; this.state="FAULT";
+  this.fault={code:code,label:label}; this.state="FAULT"; this._mintLatch();
   this._stopAll("fault"); this.adapter.setFault(code);
   this.emit("rej","⚠ 故障 "+code+" "+label+" → FAULT 锁存"); return true;
 };
@@ -1859,7 +1901,7 @@ function wireUI(){
   $("btnEnable").onclick=function(){ core.dispatch(Intent.simple("Enable")); refreshUI(); };
   $("btnStop").onclick=function(){ core.dispatch(Intent.simple("Stop")); refreshUI(); };
   $("btnEstop").onclick=function(){ clearDriveInput(); core.dispatch(Intent.simple("EStop")); refreshUI(); };
-  $("btnReset").onclick=function(){ core.dispatch(Intent.simple("Reset")); refreshUI(); };
+  $("btnReset").onclick=function(){ core.dispatch(Intent.reset(core)); refreshUI(); };
   var faultCycle=[["ENCODER_LOSS","编码器丢失·单侧拖行"],["MOTOR_OVERHEAT","电机过热·执行失能"],["COMMS_DROP","通信中断·指令失效"]];
   var fi=0;
   $("btnFault").onclick=function(){
@@ -2053,7 +2095,7 @@ function runSelfTests(render){
   (function(){
     var f=fresh(); f.c.dispatch(Intent.simple("Enable")); drive(f.c,f.a,0.8);
     f.c.dispatch(Intent.simple("EStop"));
-    var resetMoving=f.c.dispatch(Intent.simple("Reset"));
+    var resetMoving=f.c.dispatch(Intent.reset(f.c));
     var moveR=f.c.dispatch(Intent.move(1,0));
     var enableR=f.c.dispatch(Intent.simple("Enable"));
     var disableR=f.c.dispatch(Intent.simple("Disable"));
@@ -2061,9 +2103,9 @@ function runSelfTests(render){
     settle(f.c,f.a);
     var switchOk=f.c.switchTo(f.b);                        // 切换不能绕过：锁存跨载体
     var latchState=f.c.state; var latchKept=latchState==="STOPPED" && f.c.estop && !f.c.dispatch(Intent.simple("Enable"));
-    var resetOk=f.c.dispatch(Intent.simple("Reset")) && f.c.state==="OFFLINE";
+    var resetOk=f.c.dispatch(Intent.reset(f.c)) && f.c.state==="OFFLINE";
     var illegalEnable=f.c.dispatch(Intent.simple("Enable")) && !f.c.dispatch(Intent.simple("Enable"));
-    var illegalReset=!f.c.dispatch(Intent.simple("Reset"));
+    var illegalReset=!f.c.dispatch(Intent.reset(f.c));
     check("P0 急停与状态机不可绕过",
       !resetMoving&&!moveR&&!enableR&&!disableR&&switchOk&&latchKept&&resetOk&&illegalEnable&&illegalReset,
       "行驶中急停→Reset/Move/Enable/Disable 均拒绝；切换后 state="+latchState+"(锁存保持)；\n停稳 Reset→OFFLINE 须重新 Enable；READY 下重复 Enable/Reset 拒绝。\n最近拒绝示例："+rej1);
@@ -2207,7 +2249,7 @@ function runSelfTests(render){
     var estopOk=frozen&&armRejected&&f.c.cmd.throttle===0&&f.b.telemetry().targetSpeed===0&&f.b.holding;
     /* 碰撞：复位重启后持方块撞障碍，实际归零、持有保持 */
     settle(f.c,f.b);
-    f.c.dispatch(Intent.simple("Reset")); f.c.dispatch(Intent.simple("Enable"));
+    f.c.dispatch(Intent.reset(f.c)); f.c.dispatch(Intent.simple("Enable"));
     var obs=[{x:f.b.x,z:f.b.z-3,r:0.6}];
     for(var j=0;j<300;j++){ f.c.feedTelemetry(); f.c.dispatch(Intent.move(1,0)); f.b.step(0.016,obs); f.c.updateWorld(0.016); }
     var tm=f.b.telemetry();
