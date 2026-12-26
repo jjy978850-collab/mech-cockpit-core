@@ -1260,6 +1260,206 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
   pGripperOk&&prec.feedbackConfirmedAt!==null,
   'bad='+JSON.stringify(bad));}
 
+
+// ===== R7 carrier-switch precondition unification (Node + page) =====
+// Unified semantics: arm OR gripper pending (target-actual>0.02) refuses
+// the switch AND freezes BOTH actuators at actual + zeroes chassis cmd
+// (_stopAll 'switch-refused', ACTIVE->READY); carrier/session unchanged.
+// Retry after freeze succeeds only once chassis actual speed <=0.15.
+// Successful handover quiesces the OLD carrier before the swap (targets
+// frozen to actual incl. sub-eps residual, cmd zero, deadlines cleared,
+// parked halted until re-attach safeInitialize), so stepping the old
+// carrier afterwards executes no legacy target.
+function r7Page(){
+ const clock={now:0};const page=loadPageAdapters(clock);
+ const c=new page.ControlCore(()=>{});pageCores.push(c);
+ const b=new page.SixWheelArmAdapter(),a=new page.WheeledAdapter();
+ c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.dispatch(page.Intent.simple('Enable'));
+ const stepB=(n)=>{for(let i=0;i<n;i++){clock.now+=16;b.step(0.016,[]);c.feedTelemetry();}};
+ return{clock,page,c,b,a,stepB};
+}
+const r7Frozen=(ad)=>JSON.stringify(ad.armTarget)===JSON.stringify(ad.armActual)&&
+ ad.gripperTarget===ad.gripper;
+// R7-01 arm travelling -> switch refused + frozen (Node + page)
+{const r=rig();r.send('Enable');
+ r.send('SetArmTarget',{target:{reach:2.3,height:0.45,lateral:0}});r.steps(3);
+ const sess=r.core.sessionId,armAt={...r.sim.armActual};
+ const pendingBefore=r.core.armOnlyPending();
+ const sw=r.core.switchTo(new SimCarrier('R-01',{arm:false}));
+ const nodeOk=pendingBefore&&!sw.ok&&r.core.adapter===r.sim&&
+  r.core.sessionId===sess&&r.core.state==='READY'&&
+  JSON.stringify(r.sim.armTarget)===JSON.stringify(armAt)&&
+  JSON.stringify(r.sim.armActual)===JSON.stringify(armAt)&&r7Frozen(r.sim)&&
+  r.core.armDeadline===0&&r.core.gripperDeadline===0&&
+  r.core.cmd.throttle===0&&r.sim.cmd.throttle===0&&
+  r.core.stopRecord&&r.core.stopRecord.reason==='switch-refused'&&
+  r.core.lastRejection.type==='SwitchCarrier';
+ const p=r7Page();
+ p.c.dispatch(p.page.Intent.armTarget({reach:2.3,height:0.45,lateral:0}));
+ p.stepB(3);
+ const psess=p.c.sessionId,parmAt={...p.b.armActual};
+ const pPending=p.c._armOnlyPending();
+ const psw=p.c.switchTo(p.a);
+ const pageOk=pPending&&psw===false&&p.c.adapter===p.b&&
+  p.c.sessionId===psess&&p.c.state==='READY'&&
+  JSON.stringify(p.b.armTarget)===JSON.stringify(parmAt)&&
+  JSON.stringify(p.b.armActual)===JSON.stringify(parmAt)&&r7Frozen(p.b)&&
+  p.c.armDeadline===0&&p.c.gripperDeadline===0&&
+  p.c.cmd.throttle===0&&p.b.cmd.throttle===0&&
+  p.c.stopRecord&&p.c.stopRecord.reason==='switch-refused'&&
+  p.c.lastRejection.type==='SwitchCarrier';
+ check('R7-01','arm travelling switch refused Node+page: both actuators frozen at actual, deadlines/cmd zero, carrier/session/state unchanged, switch-refused record',
+  nodeOk&&pageOk,'node='+nodeOk+' page='+pageOk+' pageAdapter='+(p.c.adapter&&p.c.adapter.id));}
+// R7-02 gripper travelling (+arm offset) -> switch refused, BOTH frozen
+{const r=rig();r.send('Enable');
+ r.sim.armTarget={reach:2,height:1.2,lateral:0};
+ r.sim.gripper=0.2;r.sim.gripperTarget=1;
+ r.core.armDeadline=r.now+1500;r.core.gripperDeadline=r.now+1500;
+ const sess=r.core.sessionId,armAt={...r.sim.armActual};
+ const sw=r.core.switchTo(new SimCarrier('R-01',{arm:false}));
+ const nodeOk=!sw.ok&&r.core.adapter===r.sim&&r.core.sessionId===sess&&
+  r.core.state==='READY'&&JSON.stringify(r.sim.armTarget)===JSON.stringify(armAt)&&
+  r.sim.gripperTarget===0.2&&r.sim.gripper===0.2&&!r.sim.holding&&
+  r.core.armDeadline===0&&r.core.gripperDeadline===0&&
+  r.core.stopRecord&&r.core.stopRecord.reason==='switch-refused';
+ const p=r7Page();
+ p.b.armTarget={reach:2,height:1.2,lateral:0};
+ p.b.gripper=0.2;p.b.gripperTarget=1;
+ p.c.armDeadline=p.clock.now+1500;p.c.gripperDeadline=p.clock.now+1500;
+ const psess=p.c.sessionId,parmAt={...p.b.armActual};
+ const psw=p.c.switchTo(p.a);
+ const pageOk=psw===false&&p.c.adapter===p.b&&p.c.sessionId===psess&&
+  p.c.state==='READY'&&JSON.stringify(p.b.armTarget)===JSON.stringify(parmAt)&&
+  p.b.gripperTarget===0.2&&p.b.gripper===0.2&&!p.b.holding&&
+  p.c.armDeadline===0&&p.c.gripperDeadline===0&&
+  p.c.stopRecord&&p.c.stopRecord.reason==='switch-refused';
+ check('R7-02','gripper travelling switch refused Node+page: arm+gripper both frozen at actual (gripper 0.2), holding untouched, carrier/session unchanged',
+  nodeOk&&pageOk,'node='+nodeOk+' page='+pageOk+' pageAdapter='+(p.c.adapter&&p.c.adapter.id));}
+// R7-03 freeze then retry: chassis still fast -> refused again; stopped -> ok
+{const r=rig();r.send('Enable');
+ r.send('Move',{throttle:0.8,steer:0});r.steps(5);
+ r.send('SetArmTarget',{target:{reach:2.3,height:0.45,lateral:0}});
+ r.send('Move',{throttle:0.8,steer:0});r.step();
+ const speedBefore=Math.abs(r.sim.actualSpeed);
+ const next=new SimCarrier('R-01',{arm:false});
+ const sw1=r.core.switchTo(next);
+ const stateAfter1=r.core.state,cmdAfter1=r.core.cmd.throttle;
+ const frozen1=r7Frozen(r.sim),adapterAfter1=r.core.adapter===r.sim;
+ const sw2=r.core.switchTo(next); // chassis actual still >0.15
+ const adapterAfter2=r.core.adapter===r.sim;
+ r.steps(20);
+ const speedStopped=Math.abs(r.sim.actualSpeed);
+ const sessBefore=r.core.sessionId;
+ const sw3=r.core.switchTo(next);
+ const nodeOk=speedBefore>0.15&&!sw1.ok&&stateAfter1==='READY'&&
+  cmdAfter1===0&&frozen1&&adapterAfter1&&!sw2.ok&&adapterAfter2&&
+  speedStopped<=0.15&&sw3.ok&&r.core.adapter===next&&
+  r.core.state==='OFFLINE'&&r.core.sessionId!==sessBefore&&
+  r.sim.halted===true&&r7Frozen(r.sim)&&r.sim.cmd.throttle===0&&
+  r.core.armDeadline===0&&r.core.gripperDeadline===0&&next.cmd.throttle===0;
+ const p=r7Page();
+ p.c.dispatch(p.page.Intent.move(0.8,0));p.stepB(30);
+ p.c.dispatch(p.page.Intent.armTarget({reach:2.3,height:0.45,lateral:0}));
+ p.c.dispatch(p.page.Intent.move(0.8,0));p.stepB(1);
+ const pSpeedBefore=Math.abs(p.b.speed);
+ const psw1=p.c.switchTo(p.a);
+ const pStateAfter1=p.c.state,pCmdAfter1=p.c.cmd.throttle;
+ const pFrozen1=r7Frozen(p.b),pAdapterAfter1=p.c.adapter===p.b;
+ const psw2=p.c.switchTo(p.a);
+ const pAdapterAfter2=p.c.adapter===p.b;
+ for(let i=0;i<200&&Math.abs(p.b.speed)>0.15;i++)p.stepB(1);
+ const pSpeedStopped=Math.abs(p.b.speed);
+ const psessBefore=p.c.sessionId;
+ const psw3=p.c.switchTo(p.a);
+ const pageOk=pSpeedBefore>0.15&&psw1===false&&pStateAfter1==='READY'&&
+  pCmdAfter1===0&&pFrozen1&&pAdapterAfter1&&psw2===false&&pAdapterAfter2&&
+  pSpeedStopped<=0.15&&psw3===true&&p.c.adapter===p.a&&
+  p.c.state==='OFFLINE'&&p.c.sessionId!==psessBefore&&
+  p.b.halted===true&&r7Frozen(p.b)&&p.b.cmd.throttle===0&&
+  p.c.armDeadline===0&&p.c.gripperDeadline===0&&p.a.cmd.throttle===0;
+ check('R7-03','freeze-then-retry Node+page: arm+chassis moving refused/frozen ACTIVE->READY, immediate retry refused (actual>0.15), after stopping retry succeeds OFFLINE, old parked halted+frozen',
+  nodeOk&&pageOk,'node='+nodeOk+' page='+pageOk+
+  ' speeds='+speedBefore.toFixed(2)+'/'+pSpeedBefore.toFixed(2));}
+// R7-04 after handover old carrier executes no legacy target
+{const r=rig();r.send('Enable');
+ r.sim.armTarget={reach:r.sim.armActual.reach+0.015,
+  height:r.sim.armActual.height,lateral:0};
+ r.sim.gripper=0.5;r.sim.gripperTarget=0.515;
+ r.core.armDeadline=r.now+1500;r.core.gripperDeadline=r.now+1500;
+ r.core.cmd={throttle:0.2,steer:0.1};r.sim.cmd={throttle:0.2,steer:0.1};
+ const sw=r.core.switchTo(new SimCarrier('R-01',{arm:false}));
+ const frozenAtHandover=r7Frozen(r.sim)&&r.sim.cmd.throttle===0&&
+  r.sim.halted===true&&r.core.armDeadline===0&&r.core.gripperDeadline===0;
+ const armAt={...r.sim.armActual},gripAt=r.sim.gripper,xAt=r.sim.x,zAt=r.sim.z;
+ r.sim.armTarget={reach:2.3,height:0.45,lateral:0};r.sim.gripperTarget=1;
+ for(let i=0;i<40;i++)r.sim.step(0.05);
+ const nodeOk=sw.ok&&frozenAtHandover&&
+  JSON.stringify(r.sim.armActual)===JSON.stringify(armAt)&&
+  r.sim.gripper===gripAt&&r.sim.x===xAt&&r.sim.z===zAt;
+ const p=r7Page();
+ p.b.armTarget={reach:p.b.armActual.reach+0.015,
+  height:p.b.armActual.height,lateral:0};
+ p.b.gripper=0.5;p.b.gripperTarget=0.515;
+ p.c.armDeadline=p.clock.now+1500;p.c.gripperDeadline=p.clock.now+1500;
+ p.c.cmd={throttle:0.2,steer:0.1};p.b.cmd={throttle:0.2,steer:0.1};
+ const psw=p.c.switchTo(p.a);
+ const pFrozenAtHandover=r7Frozen(p.b)&&p.b.cmd.throttle===0&&
+  p.b.halted===true&&p.c.armDeadline===0&&p.c.gripperDeadline===0;
+ const parmAt={...p.b.armActual},pgripAt=p.b.gripper,pxAt=p.b.x,pzAt=p.b.z;
+ p.b.armTarget={reach:2.3,height:0.45,lateral:0};p.b.gripperTarget=1;
+ for(let i=0;i<100;i++)p.b.step(0.016,[]);
+ const pageOk=psw===true&&pFrozenAtHandover&&
+  JSON.stringify(p.b.armActual)===JSON.stringify(parmAt)&&
+  p.b.gripper===pgripAt&&p.b.x===pxAt&&p.b.z===pzAt;
+ check('R7-04','handover quiesces old carrier Node+page: sub-eps residual frozen to actual, cmd/deadlines zero, parked halted; stepping old carrier (even with tampered far target) moves nothing',
+  nodeOk&&pageOk,'node='+nodeOk+' page='+pageOk);}
+ // R7-05 Node/HTML differential: same sequence, same results+side effects
+{const r=rig();r.send('Enable');
+ const sess0=r.core.sessionId;
+ r.send('SetArmTarget',{target:{reach:2.3,height:0.45,lateral:0}});r.steps(3);
+ const next=new SimCarrier('R-01',{arm:false});
+ const sw1=r.core.switchTo(next);
+ const v1=[sw1.ok,r.core.adapter===r.sim,r.core.state,
+  r.core.sessionId===sess0,r7Frozen(r.sim),
+  r.core.armDeadline===0&&r.core.gripperDeadline===0,
+  r.core.cmd.throttle===0&&r.sim.cmd.throttle===0,
+  r.core.stopRecord&&r.core.stopRecord.reason];
+ const sw2=r.core.switchTo(next);
+ const v2=[sw2.ok,r.core.state,r.core.sessionId!==sess0,
+  r.sim.halted===true,r7Frozen(r.sim),r.sim.cmd.throttle===0,
+  r.core.cmd.throttle===0,next.cmd.throttle===0];
+ r.feed();const en=r.send('Enable');
+ const sw3=r.core.switchTo(r.sim);
+ const nodeVec=[...v1,...v2,en.ok,sw3.ok,r.core.state,
+  r.sim.halted===false,r7Frozen(r.sim),next.halted===true];
+ const p=r7Page();
+ const psess0=p.c.sessionId;
+ p.c.dispatch(p.page.Intent.armTarget({reach:2.3,height:0.45,lateral:0}));
+ p.stepB(3);
+ const psw1=p.c.switchTo(p.a);
+ const pv1=[psw1,p.c.adapter===p.b,p.c.state,
+  p.c.sessionId===psess0,r7Frozen(p.b),
+  p.c.armDeadline===0&&p.c.gripperDeadline===0,
+  p.c.cmd.throttle===0&&p.b.cmd.throttle===0,
+  p.c.stopRecord&&p.c.stopRecord.reason];
+ const psw2=p.c.switchTo(p.a);
+ const pv2=[psw2,p.c.state,p.c.sessionId!==psess0,
+  p.b.halted===true,r7Frozen(p.b),p.b.cmd.throttle===0,
+  p.c.cmd.throttle===0,p.a.cmd.throttle===0];
+ p.c.feedTelemetry();
+ const pen=p.c.dispatch(p.page.Intent.simple('Enable'));
+ const psw3=p.c.switchTo(p.b);
+ const pageVec=[...pv1,...pv2,pen,psw3,p.c.state,
+  p.b.halted===false,r7Frozen(p.b),p.a.halted===true];
+ const expected=[false,true,'READY',true,true,true,true,'switch-refused',
+  true,'OFFLINE',true,true,true,true,true,true,
+  true,true,'OFFLINE',true,true,true];
+ check('R7-05','Node/HTML switch differential: refuse+freeze -> retry success -> Enable new -> switch back (parked old un-halted by safeInitialize, other parked) identical results/side effects',
+  JSON.stringify(nodeVec)===JSON.stringify(expected)&&
+  JSON.stringify(pageVec)===JSON.stringify(expected),
+  'node='+JSON.stringify(nodeVec)+' page='+JSON.stringify(pageVec));}
+
 // ===== M10 metrics integrity =====
 const invariantViolations=allCores.concat(pageCores).reduce((a,c)=>a+c.violations,0);
 const avg=a=>a.length?a.reduce((x,y)=>x+y,0)/a.length:0;

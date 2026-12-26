@@ -36,4 +36,17 @@ Remaining / pending:
   valid explicit Stop creates an independent record; stationary Stop
   is alreadyStopped / ALREADY_STOPPED. Legacy telemetry `grip` is
   ignored and stripped on Node+page; canonical `gripper` only.
-- Independent re-review of round6 fixed source pending.
+- Carrier switch (R7): Node/page preconditions unified. Arm OR gripper
+  pending (target-actual>0.02) refuses the switch AND freezes BOTH
+  actuators at actual + zeroes chassis cmd (_stopAll 'switch-refused',
+  ACTIVE->READY); carrier/session unchanged, holding preserved.
+  No-carrier/same/fault/holding refusals have no freeze side effect.
+  Retry after freeze succeeds only once chassis actual speed <=0.15
+  (that refusal also _stopAll). Successful handover quiesces the OLD
+  carrier before the swap: targets frozen to actual incl. sub-eps
+  residual, cmd zero, deadlines/stopAck nonce cleared, parked halted
+  until re-attach safeInitialize (page safeInitialize now clears
+  halted, aligning Node; estop switch re-halts the new carrier).
+  Stepping the old carrier afterwards executes no legacy target
+  (page main loop steps both carriers every frame).
+- Independent re-review of round7 fixed source pending.

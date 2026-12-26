@@ -231,3 +231,46 @@ Invariant violations (monitor only, registered Node+page cores): 0.
   relabelled "grip ignored invalid (R6 not normalized)", still accepted.
 Anomalies retained: no R6 test failures on first full run (193/0);
 prior-round failure records above unchanged.
+
+## Round7 re-review fixes
+Pass: 198 / Fail: 0 (original 193 retained; +5 R7 checks R7-01..R7-05,
+each exercising Node + page-extracted core; row env counts them as
+node, so byEnv node 177 / page-extracted 21; NOT a real-browser run).
+Invariant violations (monitor only, registered Node+page cores): 0.
+Page script syntax parse: OK.
+- R7 P1 carrier-switch precondition unification: page switchTo had no
+  executor-motion check (arm travelling switch succeeded, old carrier
+  kept executing its target; page main loop steps both carriers), and
+  its success path froze the NEW carrier after the swap, not the old.
+  Node refused+froze actuators only (no chassis zero, no stop record,
+  deadlines/old target residual/parked state inconsistent).
+  Unified semantics both sides: arm OR gripper pending (>0.02) refuses
+  AND _stopAll('switch-refused') freezes BOTH actuators at actual +
+  zeroes chassis cmd, ACTIVE->READY, carrier/session unchanged,
+  holding preserved; no-carrier/same/fault/holding refusals keep no
+  freeze side effect. Retry after freeze still refuses while chassis
+  actual speed >0.15 (also _stopAll), succeeds once stopped.
+  Successful handover quiesces OLD carrier before swap: targets frozen
+  to actual incl. sub-eps residual, cmd zero, deadlines + stopAck
+  nonce cleared, parked halted until re-attach safeInitialize (page
+  safeInitialize now clears halted aligning Node; estop-latched switch
+  re-halts new carrier, page previously missed this).
+- R7-01 arm travelling (Node+page): refused, frozen at actual,
+  deadlines/cmd zero, carrier/session/state unchanged, switch-refused
+  record. R7-02 gripper travelling 0.2->1 with arm offset: refused,
+  BOTH frozen (gripper target:=0.2), holding untouched.
+  R7-03 arm+chassis moving (actual 1.50 Node / 1.34 page): refused/
+  frozen ACTIVE->READY, immediate retry refused (actual>0.15), after
+  stopping retry succeeds OFFLINE, old parked halted+frozen.
+  R7-04 sub-eps residual (arm +0.015, gripper 0.5->0.515, live cmd):
+  handover freezes residual, stepping old carrier 40x Node / 100x page
+  (even with tampered far target) moves arm/gripper/position zero.
+  R7-05 differential same sequence both sides: refuse+freeze -> retry
+  success -> Enable new carrier -> switch back (parked carrier
+  un-halted by safeInitialize, other parked halted); normalized
+  result/side-effect vectors identical and equal to expected.
+Anomalies retained: first R7 run 193 pass / 5 fail (R7-01..R7-05 all
+failed pre-fix: page switch succeeded while arm/gripper travelling
+(adapter became R-01), Node freeze had no stop record/chassis zero,
+old carrier not parked, differential vectors diverged); fixed by the
+unified semantics above, checks retained unchanged.

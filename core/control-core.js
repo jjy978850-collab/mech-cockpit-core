@@ -453,13 +453,24 @@ class ControlCore{
   if(this.adapter&&next.id===this.adapter.id)return this.reject(cmd,ERR.ILLEGAL_STATE,'same carrier');
   if(this.state==='FAULT'||this.fault)return this.reject(cmd,ERR.LATCHED,'fault latched');
   if(this.adapter&&this.adapter.holding)return this.reject(cmd,ERR.ILLEGAL_STATE,'holding, no switch');
-  if(this.armPending()){this.freezeActuators();
-    return this.reject(cmd,ERR.ILLEGAL_STATE,'arm moving, frozen, switch refused');}
+  // R7: actuator motion refuses + freezes BOTH actuators and zeroes the
+  // chassis cmd (same _stopAll as the not-stopped refusal below);
+  // carrier/session unchanged. Retry once frozen and chassis stopped.
+  if(this.armPending()){this._stopAll('switch-refused');
+    if(this.state==='ACTIVE')this.state='READY';
+    return this.reject(cmd,ERR.ILLEGAL_STATE,
+     'arm/gripper moving, frozen at actual + chassis cmd zero, switch refused');}
   const old=this.adapter;
   if(old&&Math.abs(old.telemetry().actualSpeed)>0.15){this._stopAll('switch-refused');
     if(this.state==='ACTIVE')this.state='READY';
     return this.reject(cmd,ERR.ILLEGAL_STATE,'old carrier not stopped, stop issued');}
-  if(old){old.apply({throttle:0,steer:0});old.cmd={throttle:0,steer:0};old.stopAckNonce=null;}
+  // R7 handover quiesce BEFORE swap: freeze old targets to actual
+  // (sub-eps residual included), zero cmd, clear deadlines/nonce, park
+  // halted -- the old carrier executes no legacy target afterwards.
+  if(old){this.freezeActuators();
+   old.apply({throttle:0,steer:0});old.cmd={throttle:0,steer:0};
+   old.stopAckNonce=null;old.halted=true;}
+  this.armDeadline=0;this.gripperDeadline=0;
   this._initialized=true;this.adapter=next;this.cmd={throttle:0,steer:0};this.lastMoveAt=0;
   next.safeInitialize();this._newSession(next,'session-ended:switch');
   if(next.fault){this.fault=fault(next.fault,'carrier fault');this.state='FAULT';this._mintLatch();}

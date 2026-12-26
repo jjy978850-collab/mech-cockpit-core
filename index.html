@@ -1248,10 +1248,17 @@ ControlCore.prototype.taskInfo=function(){
   }
   return info;
 };
-/* 载体切换交接协议（中枢级，不可由 UI 绕过）：
-   ① 故障锁存时拒绝切换；② 旧载体未停稳时拒绝切换并下发停车；
-   ③ 新载体安全初始化（指令/目标/实际速度归零、姿态收起），不继承危险状态；
-   ④ 急停锁存跨载体保持；新载体自带故障则如实进入 FAULT；
+/* 载体切换交接协议（中枢级，不可由 UI 绕过，与 Node core 统一 R7）：
+   ① 无载体/同载体/故障锁存/持有时拒绝，无冻结副作用；
+   ② 机械臂或夹爪运动中（目标-实际>0.02）拒绝切换，并冻结双执行器
+      于实际位置 + 底盘指令归零（_stopAll switch-refused，ACTIVE→READY），
+      载体/会话不变，持有保持；冻结后重试须底盘实际速度≤0.15，
+      未停稳拒绝同样 _stopAll 停车；
+   ③ 交接成功先静置旧载体再换：双目标冻结于实际（含 ≤0.02 残差）、
+      指令归零、期限/nonce 清除、halted 停放（重新 attach 安全初始化
+      才解除），旧载体之后 step 不执行任何遗留目标；
+   ④ 新载体安全初始化，不继承危险状态；急停锁存跨载体保持
+      （新载体 halted），新载体自带故障则如实进入 FAULT；
    ⑤ 交接后为 OFFLINE（或 STOPPED 锁存），必须重新 Enable。 */
 ControlCore.prototype.switchTo = function(next){
   var intent={type:"SwitchCarrier"};
@@ -1262,22 +1269,36 @@ ControlCore.prototype.switchTo = function(next){
     return this.reject(intent,"故障锁存中禁止切换载体绕过：先停稳复位");
   if(this.adapter && this.adapter.holding)
     return this.reject(intent,"持有方块时禁止切换载体：先在放置区释放（或任务重置）");
+  /* R7：执行器运动中拒绝 + 双冻结 + 底盘归零（与未停稳拒绝同一
+     _stopAll）；载体/会话不变，冻结停稳后重试。 */
+  if(this._armPending()){
+    this._stopAll("switch-refused");
+    if(this.state==="ACTIVE") this.state="READY";
+    return this.reject(intent,"机械臂/夹爪运动中：已冻结于实际位置、底盘指令归零，拒绝切换，停稳后重试");
+  }
   var old=this.adapter;
   if(old && Math.abs(old.telemetry().actualSpeed)>0.15){
     this._stopAll("switch-refused");
     if(this.state==="ACTIVE") this.state="READY";
     return this.reject(intent,"旧载体 "+old.id+" 未停稳（实际 "+old.telemetry().actualSpeed.toFixed(2)+" m/s），已下发停车，停稳后再切换");
   }
-  if(old){ old.apply({throttle:0,steer:0}); old.cmd={throttle:0,steer:0}; old.stopAckNonce=null; }
+  /* R7 交接静置（换载体之前对旧载体做）：双目标冻结于实际、指令
+     归零、期限/nonce 清除、halted 停放，旧载体不执行遗留目标。 */
+  if(old){
+    this._freezeActuators();
+    old.apply({throttle:0,steer:0}); old.cmd={throttle:0,steer:0};
+    old.stopAckNonce=null; old.halted=true;
+  }
+  this.armDeadline=0; this.gripperDeadline=0;
   this.adapter=next;
   this.cmd={throttle:0,steer:0}; this.lastMoveAt=0;
-  next.safeInitialize(); this._newSession(next,"session-ended:switch"); this._freezeActuators();
+  next.safeInitialize(); this._newSession(next,"session-ended:switch");
   if(next.fault){
     this.fault={code:next.fault,label:"载体自带故障，未清除"};
     this.state="FAULT"; this._mintLatch();
     this.emit("rej","载体切换 → "+next.id+"，但其故障 "+next.fault+" 未清除 → FAULT 锁存");
   }else if(this.estop){
-    this.state="STOPPED";
+    this.state="STOPPED"; next.halted=true;
     this.emit("rej","载体切换 → "+next.id+" 安全初始化完成；急停锁存跨载体保持 → STOPPED");
   }else{
     this.state="OFFLINE";
@@ -1375,7 +1396,9 @@ BaseAdapter.prototype.clearFault=function(){ this.fault=null; };
    位置/电量/自带故障如实保留（故障由中枢 呈现 为 FAULT，不假装清除）。 */
 BaseAdapter.prototype.resetManipulation=function(){ this.holding=false; };
 BaseAdapter.prototype.safeInitialize=function(){
-  this.cmd={throttle:0,steer:0}; this.speed=0; this.contact=false; this.holding=false;
+  /* halted 停放（R7 交接静置）在此解除；急停锁存时 attach/switch
+     在 safeInitialize 之后重新置 halted。 */
+  this.cmd={throttle:0,steer:0}; this.speed=0; this.contact=false; this.holding=false; this.halted=false;
   this.pose="stow";
   var p=ARM_POSES.stow;
   this.arm={base:p.base,shoulder:p.shoulder,elbow:p.elbow,wrist:p.wrist,grip:p.grip};
