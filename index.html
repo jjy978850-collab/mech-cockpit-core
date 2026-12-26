@@ -73,23 +73,35 @@ button.warnb{background:linear-gradient(180deg,rgba(180,120,20,.7),rgba(120,74,8
 .chip.alert{border-color:rgba(251,113,133,.75); background:rgba(120,16,42,.4)}
 #rejectChip{flex:1 1 230px}
 #rejectChip b{white-space:normal; font-size:12.5px; line-height:1.35; font-weight:600}
+#nextChip{flex:1 1 260px}
+#nextChip b{white-space:normal; font-size:12.5px; line-height:1.35; font-weight:600; color:#a5f3fc}
+/* V0.2 任务面板（并入遥测栏） */
+#taskBox{margin-top:11px; padding-top:10px; border-top:1px solid rgba(125,211,252,.2)}
+#taskBox h2{margin-bottom:6px}
+#taskPhase{font-size:15px; font-weight:800; color:var(--cyan); line-height:1.35}
+#taskNext{font-size:12px; line-height:1.55; color:#d7ecfb; margin:4px 0 6px}
+#taskSteps{display:flex; gap:4px; margin:7px 0}
+#taskSteps i{flex:1; height:5px; border-radius:3px; background:rgba(125,211,252,.18)}
+#taskSteps i.done{background:var(--ok)} #taskSteps i.cur{background:var(--cyan); box-shadow:0 0 8px var(--cyan)}
+#log .warn{color:#fcd34d}
 button.dim{opacity:.55}
 button.unsupported{opacity:.5; border-style:dashed}
 
 /* 左侧遥测 */
-#telemetry{position:fixed; z-index:9; left:14px; top:142px; width:218px; padding:14px 16px}
+#telemetry{position:fixed; z-index:9; left:14px; top:200px; width:228px; padding:10px 14px;
+}
 #telemetry h2,#layers h2{margin:0 0 10px; font-size:12px; letter-spacing:.22em; color:var(--dim); font-weight:600}
 #speedRow{display:flex; align-items:baseline; gap:8px}
-#speedVal{font-size:46px; font-weight:800; line-height:1; font-variant-numeric:tabular-nums;
+#speedVal{font-size:32px; font-weight:800; line-height:1; font-variant-numeric:tabular-nums;
   text-shadow:0 0 18px rgba(103,232,249,.55)}
 .unit{color:var(--dim); font-size:13px}
-.meter{height:7px; border-radius:4px; background:rgba(125,211,252,.16); overflow:hidden; margin:8px 0 12px}
+.meter{height:7px; border-radius:4px; background:rgba(125,211,252,.16); overflow:hidden; margin:6px 0 8px}
 .meter i{display:block; height:100%; width:0%; border-radius:4px;
   background:linear-gradient(90deg,var(--blue),var(--cyan)); box-shadow:0 0 10px rgba(103,232,249,.8); transition:width .12s}
-.kv{display:flex; justify-content:space-between; padding:5px 0; border-top:1px solid rgba(125,211,252,.14); font-size:13px}
+.kv{display:flex; justify-content:space-between; gap:8px; padding:3.5px 0; border-top:1px solid rgba(125,211,252,.14); font-size:12.5px}
 .kv b{font-variant-numeric:tabular-nums; font-weight:600}
 .kv span{color:var(--dim)}
-#compass{display:flex; align-items:center; gap:10px; margin-top:8px}
+#compass{display:none; align-items:center; gap:10px; margin-top:8px}
 #dial{width:52px; height:52px; border-radius:50%; border:1px solid var(--line); position:relative; flex:none;
   background:radial-gradient(circle,rgba(56,189,248,.18),rgba(7,24,43,.6))}
 #needle{position:absolute; left:50%; top:50%; width:2px; height:22px; margin:-22px 0 0 -1px;
@@ -99,7 +111,7 @@ button.unsupported{opacity:.5; border-style:dashed}
   background:rgba(190,40,70,.28); border:1px solid rgba(251,113,133,.6); color:#fecdd3}
 
 /* 右侧五层 + 日志 */
-#layers{position:fixed; z-index:9; right:14px; top:142px; width:236px; padding:14px 16px}
+#layers{position:fixed; z-index:9; right:14px; top:200px; width:236px; padding:12px 16px}
 #capLine{font-size:12px; line-height:1.55; color:#c9e7fa; padding:7px 9px; margin-bottom:6px;
   border:1px solid rgba(125,211,252,.22); border-radius:9px; background:rgba(7,24,43,.45)}
 #contactLine{display:none; margin-top:8px; padding:7px 9px; border-radius:9px; font-size:12px;
@@ -110,7 +122,7 @@ button.unsupported{opacity:.5; border-style:dashed}
 .layer small{margin-left:auto; font-size:10.5px; color:#6f93b3; font-family:ui-monospace,Menlo,monospace}
 #log{margin-top:10px; border-top:1px solid rgba(125,211,252,.16); padding-top:9px;
   font-family:ui-monospace,Menlo,Consolas,monospace; font-size:11px; line-height:1.65; color:#a5d8f5;
-  height:118px; overflow:hidden; display:flex; flex-direction:column; justify-content:flex-end}
+  height:88px; overflow:hidden; display:flex; flex-direction:column; justify-content:flex-end}
 #log div{white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
 #log .rej{color:#fda4af} #log .sys{color:#7dd3fc}
 
@@ -120,20 +132,24 @@ button.unsupported{opacity:.5; border-style:dashed}
   display:flex; align-items:flex-end; gap:12px; justify-content:space-between; pointer-events:none}
 #console>*{pointer-events:auto}
 #joyWrap{display:flex; flex-direction:column; align-items:center; gap:6px}
-#joy{width:132px; height:132px; border-radius:50%; position:relative; touch-action:none;
+#joy{width:108px; height:108px; border-radius:50%; position:relative; touch-action:none;
   background:radial-gradient(circle at 50% 38%, rgba(56,130,190,.4), rgba(7,24,43,.72) 72%);
   border:1px solid var(--line); box-shadow:0 12px 28px rgba(0,0,0,.5), inset 0 2px 0 rgba(186,230,253,.25)}
 #joy::before,#joy::after{content:""; position:absolute; background:rgba(125,211,252,.22)}
 #joy::before{left:50%; top:10%; width:1px; height:80%}
 #joy::after{top:50%; left:10%; height:1px; width:80%}
-#knob{position:absolute; left:50%; top:50%; width:54px; height:54px; margin:-27px; border-radius:50%;
+#knob{position:absolute; left:50%; top:50%; width:46px; height:46px; margin:-23px; border-radius:50%;
   background:radial-gradient(circle at 38% 30%, #bae6fd, #0284c7 68%, #075985);
   border:1px solid rgba(186,230,253,.8); box-shadow:0 8px 20px rgba(0,0,0,.55), 0 0 18px rgba(56,189,248,.45)}
 .hint{font-size:11px; color:var(--dim); text-align:center; line-height:1.5}
 #midBtns{display:flex; flex-direction:column; gap:8px; align-items:center}
 #poseRow{display:flex; gap:6px; flex-wrap:wrap; justify-content:center}
-#poseRow button{min-height:40px; padding:6px 12px; font-size:13px}
+#poseRow button{min-height:38px; padding:5px 12px; font-size:13px}
 #poseLabel{font-size:11px; color:var(--dim); letter-spacing:.18em}
+#armPad{display:grid; grid-template-columns:repeat(4,auto); gap:6px; justify-content:center}
+#armPad button{min-height:38px; padding:5px 11px; font-size:13px; touch-action:none}
+#btnGrab{background:linear-gradient(180deg,rgba(5,150,105,.8),rgba(4,95,70,.85)); border-color:rgba(52,211,153,.7); font-weight:700}
+#btnRelease{background:linear-gradient(180deg,rgba(180,120,20,.75),rgba(120,74,8,.8)); border-color:rgba(251,191,36,.65); font-weight:700}
 #mainBtns{display:grid; grid-template-columns:1fr 1fr; gap:8px; width:238px}
 #mainBtns button{font-size:14.5px; font-weight:600}
 #btnEstop{grid-column:1/-1; font-size:16px; letter-spacing:.1em}
@@ -199,10 +215,13 @@ button.unsupported{opacity:.5; border-style:dashed}
   #joy{width:112px;height:112px} #knob{width:48px;height:48px;margin:-24px}
   #mainBtns{width:168px} #mainBtns button{font-size:13px; padding:7px 6px}
   #console{gap:8px; flex-wrap:wrap}
-  #midBtns{order:-1; width:100%; gap:0}
+  #midBtns{order:-1; width:100%; gap:5px}
   #poseLabel{display:none}
-  #poseRow{justify-content:flex-end}
-  #poseRow button{min-height:38px; padding:5px 13px; font-size:13px}
+  #poseRow{justify-content:center}
+  #poseRow button{min-height:34px; padding:4px 10px; font-size:12.5px}
+  #armPad{grid-template-columns:repeat(4,1fr); width:100%}
+  #armPad button{min-height:36px; padding:4px 4px; font-size:12.5px}
+  #nextChip{flex:1 1 100%}
   .hint{display:none}
   #toast{left:10px; right:auto; top:auto; bottom:calc(218px + var(--bottom));
     transform:translateY(8px); max-width:176px; font-size:12.5px; padding:8px 11px; text-align:left}
@@ -243,6 +262,9 @@ button.unsupported{opacity:.5; border-style:dashed}
     <div class="chip" id="faultChip"><span>故障</span><b id="stFault">无</b></div>
     <div class="chip" id="estopChip"><span>急停锁存</span><b id="stEstop">否</b></div>
     <div class="chip"><span>电量</span><b id="stBatt">—</b></div>
+    <div class="chip"><span>V0.2 任务阶段</span><b id="stTask">—</b></div>
+    <div class="chip"><span>夹爪 / 持有方块</span><b id="stHold">—</b></div>
+    <div class="chip" id="nextChip"><span>下一步</span><b id="stNext">—</b></div>
     <div class="chip" id="rejectChip"><span>最近拒绝原因</span><b id="stReject">无</b></div>
   </div>
 </header>
@@ -252,18 +274,27 @@ button.unsupported{opacity:.5; border-style:dashed}
   <div id="speedRow"><div id="speedVal">0.0</div><div class="unit">m/s<br>实际速度 actualSpeed</div></div>
   <div class="meter"><i id="speedBar"></i></div>
   <div class="kv"><span>目标速度 targetSpeed</span><b id="targetVal">0.0 m/s</b></div>
-  <div class="kv"><span>执行机构反馈</span><b id="actuatorVal">—</b></div>
   <div id="contactLine">接触障碍：实际速度已归零（目标指令仍在，松开油门后倒车脱离）</div>
   <div class="kv"><span>电量</span><b id="battVal">--%</b></div>
   <div class="meter" style="margin:4px 0 6px"><i id="battBar"></i></div>
   <div class="kv"><span>位置 X / Z</span><b id="posVal">0.0 / 0.0</b></div>
-  <div class="kv"><span>限速</span><b id="limitVal">-- m/s</b></div>
-  <div class="kv"><span>指令年龄</span><b id="ageVal">—</b></div>
+  <div class="kv"><span>指令年龄 / 朝向</span><b><span id="ageVal">—</span> · <span id="headVal2">180°</span></b></div>
   <div id="compass">
     <div id="dial"><em>N</em><div id="needle"></div></div>
     <div><div style="font-size:12px;color:var(--dim)">朝向</div><b id="headVal" style="font-variant-numeric:tabular-nums">0°</b></div>
   </div>
   <div id="faultLine"></div>
+  <div id="taskBox">
+    <h2>V0.2 机械搬运任务</h2>
+    <div id="taskPhase">—</div>
+    <div id="taskSteps"><i></i><i></i><i></i><i></i></div>
+    <div id="taskNext">—</div>
+    <div class="kv"><span>末端目标 前/高/横</span><b id="armTargetVal">—</b></div>
+    <div class="kv"><span>末端实际 前/高/横</span><b id="armActualVal">—</b></div>
+    <div class="kv"><span>夹爪到方块</span><b id="cubeDist">—</b></div>
+    <div class="kv"><span>方块到放置区</span><b id="dropDist">—</b></div>
+    <div class="kv"><span>夹爪 / 持有方块</span><b><span id="gripState">—</span> · <span id="holdState">否</span></b></div>
+  </div>
 </aside>
 
 <aside id="layers" class="glass" aria-label="五层架构">
@@ -284,14 +315,25 @@ button.unsupported{opacity:.5; border-style:dashed}
     <div class="hint">摇杆驾驶<br>WASD / 方向键</div>
   </div>
   <div id="midBtns">
-    <div id="poseLabel">机械臂 / 桅杆姿态 · SET ARM POSE</div>
+    <div id="poseLabel">机械臂末端目标 · SET ARM TARGET（长按微调）</div>
     <div id="poseRow">
       <button data-pose="stow" class="on">收起</button>
-      <button data-pose="cruise">巡航</button>
+      <button data-pose="cruise">搬运位</button>
       <button data-pose="reach">展开</button>
-      <button data-pose="grab">抓取</button>
+      <button data-pose="grab">抓取位</button>
+      <button id="btnTaskReset">任务重置</button>
     </div>
-    <div class="hint">空格 停车 · Shift 增推（仍受限速）· Q/E 转向微调</div>
+    <div id="armPad">
+      <button data-arm="reach+">前伸 I</button>
+      <button data-arm="reach-">回收 K</button>
+      <button data-arm="height+">抬升 U</button>
+      <button data-arm="height-">下降 O</button>
+      <button data-arm="lateral-">左移 J</button>
+      <button data-arm="lateral+">右移 L</button>
+      <button id="btnGrab">夹紧抓取 G</button>
+      <button id="btnRelease">松开释放 H</button>
+    </div>
+    <div class="hint">空格 停车 · I/K 前后 J/L 左右 U/O 升降 · G 抓取 H 释放</div>
   </div>
   <div id="mainBtns">
     <button id="btnEnable">▶ 启动 Enable</button>
@@ -305,8 +347,8 @@ button.unsupported{opacity:.5; border-style:dashed}
 <div id="selftest" role="dialog" aria-label="安全自测">
   <div id="selftestCard" class="glass">
     <button id="selftestClose">关闭 ✕</button>
-    <h2>安全自测 · 五项验收</h2>
-    <p>用与实车相同的 ControlCore 与载体适配器在隔离实例上实跑（不扰动当前载体），每次打开重新执行。证据为实测数值，不是写死的结论。</p>
+    <h2>自测证据 · V0.1 安全五项 + V0.2 机械任务</h2>
+    <p>用与实车相同的 ControlCore、载体适配器与作业世界在隔离实例上实跑（不扰动当前载体），每次打开重新执行。证据为实测数值，不是写死的结论。人工验收：按任务面板引导实操完成一次搬运，完成时面板显示用时与抓取尝试次数。</p>
     <div id="selftestBody"></div>
   </div>
 </div>
@@ -316,7 +358,18 @@ button.unsupported{opacity:.5; border-style:dashed}
 <div id="docs" role="dialog" aria-label="对接文档">
   <div id="docsCard" class="glass">
     <button id="docsClose">关闭 ✕</button>
-    <h2>控制中枢对接文档 · V0.1</h2>
+    <h2>控制中枢对接文档 · V0.2 机械搬运任务</h2>
+    <p><strong>V0.2 任务</strong>：驾驶 R-02 六轮机械臂载体进入橙色作业区，在方块前约 2m 停车，微调机械臂末端（前伸/回收/抬升/下降/左移/右移，或 I/K、U/O、J/L 键）使夹爪距方块 ≤0.60m，按 G 抓取；抬升到搬运位，驶向绿色放置区，停车下降后按 H 释放，方块落入绿圈（半径 1.7m）判定完成。任务阶段、下一步、末端目标/实际、夹爪、持有、距离都在首屏与遥测栏实时显示。</p>
+    <table>
+      <tr><th>失败情形</th><th>中枢反馈与恢复</th></tr>
+      <tr><td>远距离抓取（&gt;1.00m）</td><td>直接拒绝，夹爪保持张开，首屏显示实际距离；驶近/前伸末端再抓</td></tr>
+      <tr><td>抓空（0.60~1.00m）</td><td>夹爪闭合但持有=false，明确提示抓空；按 H 松开，重新对准再抓</td></tr>
+      <tr><td>末端超工作空间</td><td>拒绝且目标保持不变，显示允许范围（前 0.5~2.8 / 高 0.25~2.7 / 横 ±1.3 m）</td></tr>
+      <tr><td>碰撞</td><td>实际速度归零、目标保持、持有不脱落，提示倒车脱离；方块本身也是实体障碍</td></tr>
+      <tr><td>急停</td><td>驱动+机械臂+夹爪全冻结、持有保持、锁存不可绕过；停稳复位→OFFLINE→重新 Enable</td></tr>
+      <tr><td>放置未达标</td><td>显示偏差距离，方块已脱离；重新抓起搬运，或点「任务重置」重开</td></tr>
+      <tr><td>行驶中抓取/释放、持有时切换载体</td><td>拒绝并说明原因，停车/释放后才可执行</td></tr>
+    </table>
     <p>你只做<strong>控制中枢</strong>：驾驶舱、载体、引擎、机器人都是可替换的轮子。中枢不认识任何具体载体，只认两样东西——发出去的<strong>意图指令</strong>，和收回来的<strong>状态反馈</strong>。</p>
 
     <h3>五层分离</h3>
@@ -333,8 +386,10 @@ button.unsupported{opacity:.5; border-style:dashed}
     <pre>// 意图指令：只说想干什么，不说怎么做
 Intent = { type:'Move', throttle:-1..1, steer:-1..1,
            issuedAt: ms, ttlMs: 300 }
-       | { type:'Stop' | 'Enable' | 'Disable' }
+       | { type:'Stop' | 'Enable' | 'Disable' | 'EStop' | 'Reset' | 'ResetTask' }
        | { type:'SetArmPose', pose:'stow'|'cruise'|'reach'|'grab' }
+       | { type:'SetArmTarget', target:{reach,height,lateral} }  // 末端目标,载体局部坐标 m
+       | { type:'Gripper', action:'close'|'open' }               // 中枢按抓取包络判定持有
 
 // 载体适配器：每个载体实现一份，中枢零改动
 interface IMachineAdapter {
@@ -392,7 +447,24 @@ var Intent = {
             issuedAt:performance.now(), ttlMs:300};
   },
   simple: function(type){ return {type:type, issuedAt:performance.now(), ttlMs:300}; },
-  armPose: function(pose){ return {type:"SetArmPose", pose:pose, issuedAt:performance.now(), ttlMs:1000}; }
+  armPose: function(pose){ return {type:"SetArmPose", pose:pose, issuedAt:performance.now(), ttlMs:1000}; },
+  /* V0.2：末端目标（载体局部坐标：reach 前伸 / height 高度 / lateral 横移，单位 m） */
+  armTarget: function(t){ return {type:"SetArmTarget",
+    target:{reach:t.reach, height:t.height, lateral:t.lateral},
+    issuedAt:performance.now(), ttlMs:1000}; },
+  gripper: function(action){ return {type:"Gripper", action:action,
+    issuedAt:performance.now(), ttlMs:1000}; }
+};
+/* V0.2 作业世界：方块 / 作业区 / 放置区。属于环境，不属于某个载体；
+   中枢用它做抓取与放置判定，适配器只报告末端与夹爪实测。 */
+function ManipulationWorld(){
+  this.cubeStart={x:0,z:3};
+  this.workZone={x:0,z:3,r:4.6};
+  this.dropZone={x:0,z:-7,r:1.7};
+  this.reset();
+}
+ManipulationWorld.prototype.reset=function(){
+  this.cube={x:this.cubeStart.x,y:0.3,z:this.cubeStart.z,held:false,falling:false};
 };
 function clamp(v,a,b){ return Math.max(a,Math.min(b,v)); }
 function lerp(a,b,t){ return a+(b-a)*t; }
@@ -415,7 +487,17 @@ function ControlCore(onEvent){
   this.lastRejection = null;  // {type, reason, at} 首屏常显
   this._rejKey = ""; this._rejAt = 0;
   this.onEvent = onEvent || function(){};
+  /* V0.2 任务层：世界 + 流程判定都在中枢，UI 不能绕过 */
+  this.world = null;
+  this.task = null;
+  this._resetTaskStats();
 }
+ControlCore.prototype._resetTaskStats=function(){
+  this.task={complete:false, startedAt:0, finishedMs:0,
+    graspAttempts:0, emptyGrasps:0, farRejects:0, releases:0,
+    lastPlacement:null, lastEvent:"任务待开始"};
+};
+ControlCore.prototype.attachWorld=function(world){ this.world=world; };
 ControlCore.prototype.attach = function(adapter){
   /* 仅供初始化。运行期换载体必须走 switchTo 交接协议。 */
   this.adapter = adapter;
@@ -453,6 +535,7 @@ ControlCore.prototype.dispatch = function(intent){
       if(s==="FAULT" || this.fault) return this.reject(intent,"故障锁存未解除：先停稳复位（Reset→OFFLINE），再 Enable");
       if(s!=="OFFLINE") return this.reject(intent,"非法转换："+s+" 不能 Enable（仅 OFFLINE→READY）");
       this.state="READY"; this._zeroCmd();
+      if(!this.task.complete && !this.task.startedAt) this.task.startedAt=performance.now();
       this.emit("sys","Enable → READY，载体 "+this.adapter.id+" 就绪"); return true;
     case "Disable":
       if(s==="STOPPED" || s==="FAULT")
@@ -469,13 +552,15 @@ ControlCore.prototype.dispatch = function(intent){
     case "EStop":
       if(s==="STOPPED") return this.reject(intent,"急停已锁存，无需重复触发");
       this.estop=true; this.state="STOPPED"; this._zeroCmd();
-      this.emit("rej","⛔ E-STOP 急停锁存 → STOPPED（普通指令/切换/Disable 均不可绕过）"); return true;
+      if(this.adapter) this.adapter.halted=true;   // 全停：驱动+机械臂+夹爪一起冻结，持有不脱落
+      this.emit("rej","⛔ E-STOP 急停全停锁存 → STOPPED（驱动/机械臂/夹爪全冻结，持有保持；普通指令/切换/Disable 均不可绕过）"); return true;
     case "Reset":
       if(s!=="FAULT" && s!=="STOPPED")
         return this.reject(intent,"非法转换："+s+" 无锁存可复位（仅 FAULT/STOPPED→OFFLINE）");
       if(Math.abs(this.adapter.telemetry().actualSpeed) > 0.15)
         return this.reject(intent,"载体未停稳（实际速度 "+this.adapter.telemetry().actualSpeed.toFixed(2)+" m/s），拒绝复位");
-      this.adapter.clearFault(); this.fault=null; this.estop=false;
+      this.adapter.clearFault(); this.adapter.halted=false;
+      this.fault=null; this.estop=false;
       this._zeroCmd(); this.state="OFFLINE";
       this.emit("sys","复位完成 → OFFLINE（须重新 Enable 才能操作）"); return true;
     case "SetArmPose": {
@@ -484,8 +569,43 @@ ControlCore.prototype.dispatch = function(intent){
       var cap=this.adapter.capabilities;
       if(cap.poses.indexOf(intent.pose)<0)
         return this.reject(intent,this.adapter.id+" 不支持姿态 "+intent.pose+"（能力："+cap.actuator+"，支持 "+cap.poses.join("/")+"）");
+      if(cap.arm){
+        /* 机械臂姿态预设 = 末端目标预设，仍走同一条校验路径 */
+        var preset={stow:{reach:1.2,height:2.3,lateral:0},
+                    cruise:{reach:1.5,height:1.9,lateral:0},
+                    reach:{reach:2.3,height:1.2,lateral:0},
+                    grab:{reach:2.0,height:0.45,lateral:0}}[intent.pose];
+        return this.dispatch(Intent.armTarget(preset));
+      }
       this.adapter.setArmPose(intent.pose);
       this.emit("","SetArmPose → "+intent.pose+"（"+cap.actuator+"）"); return true;
+    }
+    case "SetArmTarget": {
+      if(s!=="READY" && s!=="ACTIVE")
+        return this.reject(intent,"状态 "+s+" 拒绝机械臂指令（先启动，且锁存时全冻结）");
+      if(!this.adapter.capabilities.arm)
+        return this.reject(intent,this.adapter.id+" 无机械臂（"+this.adapter.capabilities.actuator+"），末端目标指令拒绝——切到 R-02 执行搬运任务");
+      var t=intent.target||{}, ws=this.adapter.capabilities.workspace;
+      if(!isFinite(t.reach)||!isFinite(t.height)||!isFinite(t.lateral))
+        return this.reject(intent,"末端目标非有限数，拒绝");
+      if(t.reach<ws.reach[0]||t.reach>ws.reach[1]||t.height<ws.height[0]||t.height>ws.height[1]||
+         t.lateral<ws.lateral[0]||t.lateral>ws.lateral[1])
+        return this.reject(intent,"末端目标超工作空间：前 "+t.reach.toFixed(2)+"/高 "+t.height.toFixed(2)+"/横 "+t.lateral.toFixed(2)+
+          " m，允许 前 "+ws.reach.join("~")+" 高 "+ws.height.join("~")+" 横 "+ws.lateral.join("~")+"，目标保持不变");
+      this.adapter.armTarget={reach:t.reach,height:t.height,lateral:t.lateral};
+      return true;
+    }
+    case "Gripper": return this._gripper(intent);
+    case "ResetTask": {
+      if(s==="STOPPED"||s==="FAULT")
+        return this.reject(intent,"锁存状态 "+s+" 禁止任务重置绕过：先停稳复位");
+      if(this.adapter && Math.abs(this.adapter.telemetry().actualSpeed)>0.15)
+        return this.reject(intent,"载体未停稳，拒绝任务重置");
+      if(this.world) this.world.reset();
+      if(this.adapter) this.adapter.resetManipulation();
+      this._resetTaskStats();
+      this.emit("sys","任务重置：方块回作业区、夹爪张开、持有清除，重新开始搬运");
+      return true;
     }
     case "Move": {
       if(s!=="READY" && s!=="ACTIVE")
@@ -505,6 +625,135 @@ ControlCore.prototype.dispatch = function(intent){
   }
   return this.reject(intent,"未知指令类型");
 };
+/* ---- V0.2 抓取 / 释放 / 任务判定 ----
+   抓取包络：夹爪实际位置到方块中心 ≤0.60m 成功持有；
+   0.60~1.00m 夹爪闭合但抓空（持有=false，明确反馈）；
+   >1.00m 直接拒绝，夹爪保持张开。行驶中禁止抓取/释放。 */
+ControlCore.prototype.gripperWorld=function(){
+  var a=this.adapter;
+  if(!a || !a.armActual) return null;
+  var fx=Math.sin(a.heading), fz=Math.cos(a.heading);
+  var rx=Math.cos(a.heading), rz=-Math.sin(a.heading);
+  return {x:a.x+fx*a.armActual.reach+rx*a.armActual.lateral,
+          y:a.armActual.height,
+          z:a.z+fz*a.armActual.reach+rz*a.armActual.lateral};
+};
+ControlCore.prototype.cubeDistance=function(){
+  if(!this.world) return Infinity;
+  var g=this.gripperWorld(); if(!g) return Infinity;
+  var c=this.world.cube;
+  return Math.hypot(g.x-c.x,g.y-c.y,g.z-c.z);
+};
+ControlCore.prototype._gripper=function(intent){
+  var s=this.state, a=this.adapter;
+  if(s!=="READY" && s!=="ACTIVE")
+    return this.reject(intent,"状态 "+s+" 拒绝夹爪指令（锁存时夹爪冻结）");
+  if(!a.capabilities.arm)
+    return this.reject(intent,a.id+" 无机械臂/夹爪，抓取指令拒绝——切到 R-02");
+  var speed=Math.abs(a.telemetry().actualSpeed);
+  if(intent.action==="close"){
+    if(a.holding) return this.reject(intent,"已持有方块，重复夹紧拒绝（先搬运到放置区再释放）");
+    if(a.gripperTarget>0.5) return this.reject(intent,"夹爪已闭合（空夹），先松开 H 再重新对准抓取");
+    if(speed>0.3) return this.reject(intent,"行驶中禁止抓取（实际速度 "+speed.toFixed(2)+" m/s），停车停稳后再夹紧");
+    if(!this.world) return this.reject(intent,"作业世界未接入");
+    var d=this.cubeDistance();
+    if(d>1.0){
+      this.task.farRejects++;
+      return this.reject(intent,"距离方块 "+d.toFixed(2)+" m，超出抓取包络（≤0.60m 才可抓），远距离抓取拒绝，夹爪保持张开");
+    }
+    this.task.graspAttempts++;
+    a.gripperTarget=1;
+    if(d<=0.6){
+      a.holding=true; this.world.cube.held=true; this.world.cube.falling=false;
+      this.task.lastEvent="抓取成功（距离 "+d.toFixed(2)+" m），方块已持有";
+      this.emit("sys","✓ 抓取成功：夹爪距方块 "+d.toFixed(2)+" m，持有=true。抬升到搬运位后驶向绿色放置区");
+    }else{
+      a.holding=false; this.task.emptyGrasps++;
+      this.task.lastEvent="抓空（距离 "+d.toFixed(2)+" m），未持有";
+      this.emit("warn","⚠ 抓空：夹爪距方块 "+d.toFixed(2)+" m（>0.60m 包络），夹爪已闭合但持有=false。松开 H，重新对准再抓");
+    }
+    return true;
+  }
+  if(intent.action==="open"){
+    if(a.gripperTarget<0.5 && !a.holding)
+      return this.reject(intent,"夹爪已张开且未持有，无可释放");
+    if(a.holding && speed>0.5)
+      return this.reject(intent,"行驶中禁止释放（实际速度 "+speed.toFixed(2)+" m/s），停车后再松开，避免方块甩出");
+    a.gripperTarget=0;
+    if(a.holding){
+      a.holding=false;
+      var c=this.world.cube; c.held=false; c.falling=true;
+      this.task.releases++;
+      var dz=this.world.dropZone;
+      var pd=Math.hypot(c.x-dz.x,c.z-dz.z);
+      this.task.lastPlacement={dist:pd,inside:pd<=dz.r};
+      if(pd<=dz.r){
+        this.task.complete=true;
+        this.task.finishedMs=this.task.startedAt?performance.now()-this.task.startedAt:0;
+        this.task.lastEvent="放置成功，任务完成";
+        this.emit("sys","🏁 放置判定通过：方块落在放置区内（距中心 "+pd.toFixed(2)+" m ≤ 半径 "+dz.r+" m），搬运任务完成！用时 "+
+          Math.round(this.task.finishedMs/1000)+"s，抓取尝试 "+this.task.graspAttempts+" 次");
+      }else{
+        this.task.lastEvent="放置偏差 "+pd.toFixed(2)+" m，未进放置区";
+        this.emit("warn","⚠ 放置未达标：方块距放置区中心 "+pd.toFixed(2)+" m（半径 "+dz.r+" m），已脱离夹爪。重新对准抓起再搬运");
+      }
+    }else{
+      this.task.lastEvent="空夹爪已松开，可重新对准";
+      this.emit("","夹爪松开（未持有），可重新对准方块");
+    }
+    return true;
+  }
+  return this.reject(intent,"未知夹爪动作 "+intent.action);
+};
+/* 每帧推进世界：持有时方块随夹爪；释放后自由下落到地面。 */
+ControlCore.prototype.updateWorld=function(dt){
+  if(!this.world) return;
+  var c=this.world.cube, a=this.adapter;
+  if(c.held && a && a.holding){
+    var g=this.gripperWorld();
+    if(g){ c.x=g.x; c.z=g.z; c.y=Math.max(0.3,g.y-0.18); }
+  }else if(c.falling){
+    c.y-=4.5*dt;
+    if(c.y<=0.3){ c.y=0.3; c.falling=false; }
+  }
+};
+ControlCore.prototype.taskInfo=function(){
+  var a=this.adapter, w=this.world;
+  var info={phase:"—",step:0,next:"—",cubeDist:Infinity,dropDist:Infinity,
+            carrierToCube:Infinity,complete:false};
+  if(!a||!w) return info;
+  var c=w.cube;
+  info.cubeDist=this.cubeDistance();
+  info.dropDist=Math.hypot(c.x-w.dropZone.x,c.z-w.dropZone.z);
+  info.carrierToCube=Math.hypot(a.x-c.x,a.z-c.z);
+  info.complete=this.task.complete;
+  if(this.task.complete){
+    info.phase="④ 任务完成 ✓"; info.step=4;
+    info.next="搬运完成：用时 "+Math.round(this.task.finishedMs/1000)+"s，抓取尝试 "+this.task.graspAttempts+
+      " 次（抓空 "+this.task.emptyGrasps+"，远距拒绝 "+this.task.farRejects+"）。点「任务重置」再来一次";
+  }else if(!a.capabilities.arm){
+    info.phase="需切换载体"; info.step=0;
+    info.next="当前 "+a.id+" 无机械臂，切换到 R-02 六轮+机械臂执行搬运任务";
+  }else if(a.holding){
+    if(Math.hypot(a.x-w.dropZone.x,a.z-w.dropZone.z)<=w.dropZone.r+2.2){
+      info.phase="④ 到达放置区 · 释放"; info.step=4;
+      info.next="停车，下降末端后按 H /「松开释放」，方块落入绿圈即判定通过";
+    }else{
+      info.phase="③ 搬运中 · 持有方块"; info.step=3;
+      info.next="保持搬运位（抬升），驾驶到绿色放置区（方块距区中心 "+info.dropDist.toFixed(1)+" m），避开货箱锥桶";
+    }
+  }else if(info.carrierToCube<=w.workZone.r){
+    info.phase="② 作业区内 · 对准抓取"; info.step=2;
+    info.next=a.gripperTarget>0.5
+      ? "夹爪空闭合中：按 H 松开，微调末端到夹爪距方块 ≤0.60m 再按 G"
+      : "停车停稳，微调末端（前伸/下降/横移）使夹爪距方块 ≤0.60m（当前 "+
+        (isFinite(info.cubeDist)?info.cubeDist.toFixed(2):"—")+" m），按 G /「夹紧抓取」";
+  }else{
+    info.phase="① 进入作业区"; info.step=1;
+    info.next="启动后驾驶 R-02 前往橙色方块作业区（载体距方块 "+info.carrierToCube.toFixed(1)+" m），在方块前约 2m 停车";
+  }
+  return info;
+};
 /* 载体切换交接协议（中枢级，不可由 UI 绕过）：
    ① 故障锁存时拒绝切换；② 旧载体未停稳时拒绝切换并下发停车；
    ③ 新载体安全初始化（指令/目标/实际速度归零、姿态收起），不继承危险状态；
@@ -517,6 +766,8 @@ ControlCore.prototype.switchTo = function(next){
     return this.reject(intent,"已是当前载体 "+next.id+"，无需切换");
   if(this.state==="FAULT" || this.fault)
     return this.reject(intent,"故障锁存中禁止切换载体绕过：先停稳复位");
+  if(this.adapter && this.adapter.holding)
+    return this.reject(intent,"持有方块时禁止切换载体：先在放置区释放（或任务重置）");
   var old=this.adapter;
   if(old && Math.abs(old.telemetry().actualSpeed)>0.15){
     this._zeroCmd();
@@ -598,6 +849,7 @@ function BaseAdapter(id,capabilities,accel,turnRate,startX,startZ,startHeading){
   this.accel=accel; this.turnRate=turnRate;
   this.x=startX; this.z=startZ; this.heading=startHeading;
   this.speed=0; this.battery=92; this.fault=null; this.contact=false;
+  this.halted=false; this.holding=false;
   this.cmd={throttle:0,steer:0};
   this.pose="stow";
   var p=ARM_POSES.stow;
@@ -610,8 +862,9 @@ BaseAdapter.prototype.setFault=function(code){ this.fault=code; };
 BaseAdapter.prototype.clearFault=function(){ this.fault=null; };
 /* 安全初始化：交接/上电时调用。指令、目标、实际速度归零，姿态收起；
    位置/电量/自带故障如实保留（故障由中枢 呈现 为 FAULT，不假装清除）。 */
+BaseAdapter.prototype.resetManipulation=function(){ this.holding=false; };
 BaseAdapter.prototype.safeInitialize=function(){
-  this.cmd={throttle:0,steer:0}; this.speed=0; this.contact=false;
+  this.cmd={throttle:0,steer:0}; this.speed=0; this.contact=false; this.holding=false;
   this.pose="stow";
   var p=ARM_POSES.stow;
   this.arm={base:p.base,shoulder:p.shoulder,elbow:p.elbow,wrist:p.wrist,grip:p.grip};
@@ -654,7 +907,7 @@ BaseAdapter.prototype.stepDrive=function(dt,obstacles){
 BaseAdapter.prototype.stepActuator=function(dt){ /* 子类覆写：桅杆 / 机械臂各自的执行机构 */ };
 BaseAdapter.prototype.step=function(dt,obstacles){
   this.stepDrive(dt,obstacles);
-  if(!this.fault) this.stepActuator(dt);        // 故障时执行机构冻结
+  if(!this.fault && !this.halted) this.stepActuator(dt);  // 故障/急停时执行机构冻结
 };
 BaseAdapter.prototype.telemetry=function(){
   var deg=((this.heading*180/Math.PI)%360+360)%360;
@@ -669,7 +922,7 @@ function WheeledAdapter(){
   BaseAdapter.call(this,"R-01",
     {maxSpeed:7.5, drive:"四轮", actuator:"传感器桅杆", arm:false,
      poses:["stow","cruise"], label:"巡行者 R-01 · 四轮+桅杆"},
-    4.6,1.15,0,10,Math.PI);
+    4.6,1.15,-8,13,Math.PI);
   this.radius=0.95;
 }
 WheeledAdapter.prototype=Object.create(BaseAdapter.prototype);
@@ -687,23 +940,39 @@ WheeledAdapter.prototype.telemetry=function(){
 function SixWheelArmAdapter(){
   BaseAdapter.call(this,"R-02",
     {maxSpeed:4.6, drive:"六轮摇臂", actuator:"三关节机械臂+夹爪", arm:true,
-     poses:["stow","cruise","reach","grab"], label:"拓荒者 R-02 · 六轮+机械臂"},
-    2.7,0.8,7,13,Math.PI);
+     poses:["stow","cruise","reach","grab"], label:"拓荒者 R-02 · 六轮+机械臂",
+     workspace:{reach:[0.5,2.8],height:[0.25,2.7],lateral:[-1.3,1.3]}},
+    2.7,0.8,0,13,Math.PI);
   this.radius=1.2;
+  /* V0.2 末端伺服：目标与实际分离，实际以有限速度追赶目标 */
+  this.armTarget={reach:1.2,height:2.3,lateral:0};
+  this.armActual={reach:1.2,height:2.3,lateral:0};
+  this.gripper=0; this.gripperTarget=0;   // 0 张开 → 1 闭合（实际值）
 }
 SixWheelArmAdapter.prototype=Object.create(BaseAdapter.prototype);
+SixWheelArmAdapter.prototype.resetManipulation=function(){
+  this.holding=false; this.gripper=0; this.gripperTarget=0;
+  this.armTarget={reach:1.2,height:2.3,lateral:0};
+};
+SixWheelArmAdapter.prototype.safeInitialize=function(){
+  BaseAdapter.prototype.safeInitialize.call(this);
+  this.resetManipulation();
+  this.armActual={reach:1.2,height:2.3,lateral:0};
+};
 SixWheelArmAdapter.prototype.stepActuator=function(dt){
-  var t=ARM_POSES[this.pose], k=1-Math.exp(-2.4*dt);   // 重臂运动更慢
-  this.arm.base=lerp(this.arm.base,t.base,k);
-  this.arm.shoulder=lerp(this.arm.shoulder,t.shoulder,k);
-  this.arm.elbow=lerp(this.arm.elbow,t.elbow,k);
-  this.arm.wrist=lerp(this.arm.wrist,t.wrist,k);
-  this.arm.grip=lerp(this.arm.grip,t.grip,k);
+  var rate=1.05*dt;   // 末端最大速度 m/s，目标/实际差如实可见
+  ["reach","height","lateral"].forEach(function(k){
+    this.armActual[k]+=clamp(this.armTarget[k]-this.armActual[k],-rate,rate);
+  },this);
+  this.gripper+=clamp(this.gripperTarget-this.gripper,-2.2*dt,2.2*dt);
+  this.arm.grip=this.gripper;
 };
 SixWheelArmAdapter.prototype.telemetry=function(){
   var tm=BaseAdapter.prototype.telemetry.call(this);
-  tm.actuator="机械臂 "+this.pose+" · 夹爪 "+Math.round(this.arm.grip*100)+"%";
-  tm.grip=this.arm.grip;
+  tm.actuator="机械臂 · 夹爪"+Math.round(this.gripper*100)+"%"+(this.holding?" · 持有":" · 未持有");
+  tm.grip=this.gripper; tm.holding=this.holding;
+  tm.armTarget={reach:this.armTarget.reach,height:this.armTarget.height,lateral:this.armTarget.lateral};
+  tm.armActual={reach:this.armActual.reach,height:this.armActual.height,lateral:this.armActual.lateral};
   return tm;
 };
 
@@ -711,6 +980,7 @@ SixWheelArmAdapter.prototype.telemetry=function(){
 var obstacles=[];   // {x,z,r} 碰撞体，适配器 step 使用
 var scene, camera, renderer, rig, clock;
 var carrierViews={};  // id -> {group, wheels[], armJoints{}, mast, beacon}
+var cubeMesh=null, dropRing=null, world=null;
 var activeAdapter, core, viewMode="chase";
 var camPos=new THREE.Vector3(0,6,22), camTarget=new THREE.Vector3();
 
@@ -798,12 +1068,14 @@ function buildR02(){
   var wrist=new THREE.Group(); wrist.position.set(0,1.1,0); elbow.add(wrist);
   var wj=cyl(0.11,0.11,0.4,M.joint,0,0,0,18); wj.rotation.z=Math.PI/2; wrist.add(wj);
   wrist.add(box(0.3,0.34,0.3,M.dark,0,0.22,0));
+  var fingers=[];
   [-1,1].forEach(function(s){
     var finger=box(0.07,0.5,0.12,M.joint,s*0.14,0.58,0); finger.rotation.z=-s*0.18; wrist.add(finger);
+    fingers.push({mesh:finger,side:s});
   });
   var beacon=cyl(0.05,0.07,0.1,M.glowAmber,-0.6,1.42,-1.15); g.add(beacon);
   g.add(cyl(0.02,0.02,0.9,M.joint,0.62,1.8,-1.2));              // 天线
-  return {group:g,wheels:wheels,wheelR:0.46,
+  return {group:g,wheels:wheels,wheelR:0.46,fingers:fingers,
           armJoints:{base:base,shoulder:shoulder,elbow:elbow,wrist:wrist},beacon:beacon};
 }
 
@@ -912,6 +1184,28 @@ function buildScene(){
     transparent:true,opacity:0.65,depthWrite:false,color:0xbfe9ff}));
   dust.name="dust"; scene.add(dust);
 
+  /* V0.2 任务物件：作业区（方块）→ 放置区（绿圈） */
+  var workRing=new THREE.Mesh(new THREE.RingGeometry(4.45,4.6,56),
+    new THREE.MeshBasicMaterial({color:0xf59e0b,transparent:true,opacity:0.75,side:THREE.DoubleSide}));
+  workRing.rotation.x=-Math.PI/2; workRing.position.set(0,0.04,3); scene.add(workRing);
+  var dropDisc=new THREE.Mesh(new THREE.CircleGeometry(1.7,44),
+    new THREE.MeshBasicMaterial({color:0x34d399,transparent:true,opacity:0.16,side:THREE.DoubleSide}));
+  dropDisc.rotation.x=-Math.PI/2; dropDisc.position.set(0,0.04,-7); scene.add(dropDisc);
+  dropRing=new THREE.Mesh(new THREE.RingGeometry(1.58,1.72,48),
+    new THREE.MeshBasicMaterial({color:0x34d399,transparent:true,opacity:0.95,side:THREE.DoubleSide}));
+  dropRing.rotation.x=-Math.PI/2; dropRing.position.set(0,0.05,-7); scene.add(dropRing);
+  for(var dp=0;dp<4;dp++){
+    var da=dp*Math.PI/2+Math.PI/4;
+    var post=cyl(0.05,0.05,0.9,new THREE.MeshStandardMaterial({color:0x064e3b,emissive:0x34d399,emissiveIntensity:1.6}),
+      Math.sin(da)*1.7,0.45,-7+Math.cos(da)*1.7,10);
+    scene.add(post);
+  }
+  cubeMesh=new THREE.Group();
+  var cubeBody=box(0.6,0.6,0.6,mat(0xf59e0b,0.45,0.25),0,0,0); cubeMesh.add(cubeBody);
+  cubeMesh.add(box(0.64,0.1,0.64,M.glowAmber,0,0.22,0));
+  cubeMesh.add(box(0.64,0.1,0.64,M.dark,0,-0.22,0));
+  cubeMesh.position.set(0,0.3,3); scene.add(cubeMesh);
+
   carrierViews["R-01"]=buildR01(); scene.add(carrierViews["R-01"].group);
   carrierViews["R-02"]=buildR02(); scene.add(carrierViews["R-02"].group);
 
@@ -927,10 +1221,31 @@ function syncCarrierView(adapter,dt,t){
   var spin=adapter.speed/v.wheelR*dt;
   v.wheels.forEach(function(w){ w.rotation.x+=spin; });
   var j=v.armJoints;
-  if(j.base) j.base.rotation.y=adapter.arm.base;
-  if(j.shoulder) j.shoulder.rotation.x=adapter.arm.shoulder;
-  if(j.elbow) j.elbow.rotation.x=adapter.arm.elbow;
-  if(j.wrist) j.wrist.rotation.x=adapter.arm.wrist;
+  if(adapter.armActual && j.elbow){
+    /* V0.2 两连杆逆解：末端实际位置 → 肩/肘/腕关节角，夹爪朝下 */
+    var aa=adapter.armActual;
+    j.base.rotation.y=Math.atan2(aa.lateral,aa.reach-1.05);
+    var dz=Math.hypot(aa.reach-1.05,aa.lateral), dy=aa.height-1.82;
+    var L1=1.3,L2=1.85;   // 上臂 / 前臂+腕+夹爪等效长
+    var d=clamp(Math.hypot(dz,dy),0.35,L1+L2-0.03);
+    var phi=Math.atan2(dz,dy);
+    var alpha=Math.acos(clamp((L1*L1+d*d-L2*L2)/(2*L1*d),-1,1));
+    var beta=Math.acos(clamp((L2*L2+d*d-L1*L1)/(2*L2*d),-1,1));
+    var shoulder=phi-alpha, fore=phi+beta;
+    j.shoulder.rotation.x=shoulder;
+    j.elbow.rotation.x=fore-shoulder;
+    j.wrist.rotation.x=Math.PI-fore;
+    if(v.fingers) v.fingers.forEach(function(f){
+      var spread=lerp(0.24,0.1,adapter.gripper||0);
+      f.mesh.position.x=f.side*spread;
+      f.mesh.rotation.z=-f.side*lerp(0.3,0.05,adapter.gripper||0);
+    });
+  }else{
+    if(j.base) j.base.rotation.y=adapter.arm.base;
+    if(j.shoulder) j.shoulder.rotation.x=adapter.arm.shoulder;
+    if(j.elbow) j.elbow.rotation.x=adapter.arm.elbow;
+    if(j.wrist) j.wrist.rotation.x=adapter.arm.wrist;
+  }
   /* 信标：故障红闪 / 急停常亮 / 正常呼吸 */
   var isActive=(adapter===activeAdapter);
   if(isActive && core.state==="FAULT"){
@@ -957,11 +1272,31 @@ function handleInputLoss(source){
   if(typeof core!=="undefined" && core) core.inputLost(source);
   if(typeof refreshUI==="function") refreshUI();
 }
+function nudgeArm(axis,delta){
+  var a=activeAdapter;
+  if(!a || !a.armTarget){
+    core.dispatch(Intent.armTarget({reach:1,height:1,lateral:0}));  // 由中枢拒绝并说明
+    refreshUI(); return;
+  }
+  var t={reach:a.armTarget.reach,height:a.armTarget.height,lateral:a.armTarget.lateral};
+  t[axis]+=delta;
+  core.dispatch(Intent.armTarget(t));
+  refreshUI();
+}
 addEventListener("keydown",function(e){
   if(["ArrowUp","ArrowDown","ArrowLeft","ArrowRight"," "].indexOf(e.key)>=0) e.preventDefault();
   input.keys[e.key.toLowerCase()]=true;
   if(e.key===" " && !e.repeat) core.dispatch(Intent.simple("Stop"));
   if((e.key==="Enter") && !e.repeat) core.dispatch(Intent.simple("Enable"));
+  var k=e.key.toLowerCase();
+  if(k==="i") nudgeArm("reach",0.12);
+  if(k==="k") nudgeArm("reach",-0.12);
+  if(k==="j") nudgeArm("lateral",-0.12);
+  if(k==="l") nudgeArm("lateral",0.12);
+  if(k==="u") nudgeArm("height",0.12);
+  if(k==="o") nudgeArm("height",-0.12);
+  if(k==="g" && !e.repeat){ core.dispatch(Intent.gripper("close")); refreshUI(); }
+  if(k==="h" && !e.repeat){ core.dispatch(Intent.gripper("open")); refreshUI(); }
 });
 addEventListener("keyup",function(e){ input.keys[e.key.toLowerCase()]=false; });
 addEventListener("blur",function(){ handleInputLoss("窗口失焦"); });
@@ -1052,7 +1387,7 @@ function switchCarrier(id){
     activeAdapter=adapters[id];
     $("carrierA").classList.toggle("on",id==="R-01");
     $("carrierB").classList.toggle("on",id==="R-02");
-    document.querySelectorAll("#poseRow button").forEach(function(x){
+    document.querySelectorAll("#poseRow button[data-pose]").forEach(function(x){
       x.classList.toggle("on",x.dataset.pose==="stow");
     });
     toast(core.state==="STOPPED"
@@ -1067,7 +1402,7 @@ function refreshUI(){
   $("stateDot").style.background=ui.color; $("stateDot").style.color=ui.color;
   $("stateSub").textContent=cap.label+" · 限速 "+core.speedLimit().toFixed(1)+" m/s";
   /* 首屏状态条 */
-  $("stCarrier").textContent=activeAdapter.id+" "+cap.drive+"·限"+core.speedLimit().toFixed(1);
+  $("stCarrier").textContent=activeAdapter.id+" · 限"+core.speedLimit().toFixed(1);
   var op=$("stOperable"); op.textContent=core.operableReason();
   op.className=core.canOperate()?"okv":"warnv";
   $("stTarget").textContent=tm.targetSpeed.toFixed(1)+" m/s";
@@ -1081,11 +1416,37 @@ function refreshUI(){
   $("stBatt").textContent=tm.battery.toFixed(0)+"%";
   $("stReject").textContent=core.lastRejection
     ? core.lastRejection.type+"："+core.lastRejection.reason : "无";
+  /* V0.2 任务反馈：阶段 / 下一步 / 目标与实际 / 夹爪 / 持有 */
+  var ti=core.taskInfo();
+  var stT=$("stTask"); stT.textContent=ti.phase;
+  stT.className=ti.complete?"okv":"";
+  var holdTxt=cap.arm
+    ? (Math.round((tm.grip||0)*100)+"% · "+(tm.holding?"持有方块 ✓":"未持有"))
+    : "无夹爪";
+  var stH=$("stHold"); stH.textContent=holdTxt;
+  stH.className=tm.holding?"okv":"";
+  $("stNext").textContent=ti.next;
+  $("taskPhase").textContent=ti.phase;
+  $("taskNext").textContent=ti.next;
+  var steps=$("taskSteps").children;
+  for(var si=0;si<steps.length;si++)
+    steps[si].className=ti.complete||si<ti.step-1?"done":(si===ti.step-1?"cur":"");
+  function fmtArm(v){ return v?v.reach.toFixed(2)+" / "+v.height.toFixed(2)+" / "+v.lateral.toFixed(2):"无机械臂"; }
+  $("armTargetVal").textContent=fmtArm(tm.armTarget);
+  $("armActualVal").textContent=fmtArm(tm.armActual);
+  $("cubeDist").textContent=isFinite(ti.cubeDist)?ti.cubeDist.toFixed(2)+" m（≤0.60 可抓）":"—";
+  $("dropDist").textContent=ti.dropDist.toFixed(2)+" m（半径 1.7）";
+  $("gripState").textContent=cap.arm
+    ? Math.round((tm.grip||0)*100)+"% "+(activeAdapter.gripperTarget>0.5?"闭合":"张开")
+    : "无夹爪";
+  var hs=$("holdState");
+  hs.textContent=tm.holding?"是 · 方块随夹爪":"否";
+  hs.style.color=tm.holding?"var(--ok)":"";
   /* 能力识别：姿态标签与不支持按钮（仍可点，由中枢拒绝并显示原因） */
   $("poseLabel").textContent=cap.arm
-    ? "机械臂姿态 · SET ARM POSE（"+activeAdapter.id+" 支持全部）"
-    : "桅杆姿态 · SET POSE（"+activeAdapter.id+" 无机械臂，展开/抓取将被拒绝）";
-  document.querySelectorAll("#poseRow button").forEach(function(b){
+    ? "机械臂末端目标 · SET ARM TARGET（长按微调，G 抓取 H 释放）"
+    : "桅杆姿态 · SET POSE（"+activeAdapter.id+" 无机械臂，末端/抓取指令将被拒绝）";
+  document.querySelectorAll("#poseRow button[data-pose]").forEach(function(b){
     var supported=cap.poses.indexOf(b.dataset.pose)>=0;
     b.classList.toggle("unsupported",!supported);
     b.title=supported?"":activeAdapter.id+" 不支持此姿态，点击查看拒绝原因";
@@ -1123,14 +1484,32 @@ function wireUI(){
   $("carrierB").onclick=function(){ switchCarrier("R-02"); };
   $("viewChase").onclick=function(){ setView("chase"); };
   $("viewCockpit").onclick=function(){ setView("cockpit"); };
-  document.querySelectorAll("#poseRow button").forEach(function(b){
+  document.querySelectorAll("#poseRow button[data-pose]").forEach(function(b){
     b.onclick=function(){
       if(core.dispatch(Intent.armPose(b.dataset.pose))){
-        document.querySelectorAll("#poseRow button").forEach(function(x){ x.classList.toggle("on",x===b); });
+        document.querySelectorAll("#poseRow button[data-pose]").forEach(function(x){ x.classList.toggle("on",x===b); });
       }
       refreshUI();
     };
   });
+  document.querySelectorAll("#armPad [data-arm]").forEach(function(b){
+    var spec=b.dataset.arm, axis=spec.slice(0,-1), delta=spec.slice(-1)==="+"?0.12:-0.12;
+    var timer=null;
+    function start(e){ e.preventDefault(); nudgeArm(axis,delta);
+      clearInterval(timer); timer=setInterval(function(){ nudgeArm(axis,delta); },110); }
+    function stop(){ clearInterval(timer); timer=null; }
+    b.addEventListener("pointerdown",start);
+    b.addEventListener("pointerup",stop);
+    b.addEventListener("pointerleave",stop);
+    b.addEventListener("pointercancel",stop);
+  });
+  $("btnGrab").onclick=function(){ core.dispatch(Intent.gripper("close")); refreshUI(); };
+  $("btnRelease").onclick=function(){ core.dispatch(Intent.gripper("open")); refreshUI(); };
+  $("btnTaskReset").onclick=function(){
+    clearDriveInput();
+    if(core.dispatch(Intent.simple("ResetTask"))) toast("任务已重置：方块回作业区，重新搬运");
+    refreshUI();
+  };
   $("btnDocs").onclick=function(){ $("docs").classList.add("open"); };
   $("docsClose").onclick=function(){ $("docs").classList.remove("open"); };
   $("docs").addEventListener("click",function(e){ if(e.target===$("docs")) $("docs").classList.remove("open"); });
@@ -1171,9 +1550,28 @@ function frame(){
     if(core.dispatch(intent)){ pulseLayer("ly-core"); pulseLayer("ly-adapter"); }
   }
   core.tick(now);
-  /* ④ 两个载体都推进（未选中者静止），⑤ 反馈来自适配器实测 */
-  adapters["R-01"].step(dt,obstacles);
-  adapters["R-02"].step(dt,obstacles);
+  /* ④ 两个载体都推进（未选中者静止），⑤ 反馈来自适配器实测。
+     未持有的方块是实体障碍：载体撞上会停，不会碾过去。 */
+  var obs=obstacles;
+  if(world && !world.cube.held)
+    obs=obstacles.concat([{x:world.cube.x,z:world.cube.z,r:0.42}]);
+  adapters["R-01"].step(dt,obs);
+  adapters["R-02"].step(dt,obs);
+  core.updateWorld(dt);
+  if(cubeMesh && world){
+    cubeMesh.position.set(world.cube.x,world.cube.y,world.cube.z);
+    if(world.cube.held) cubeMesh.rotation.y=activeAdapter.heading;
+    var pulse=core.task.complete?1:0.75+0.25*Math.sin(t*3);
+    if(dropRing) dropRing.material.opacity=pulse;
+  }
+  /* 碰撞边沿反馈：只在接触发生瞬间提示，不刷屏 */
+  var contactNow=activeAdapter.contact;
+  if(contactNow && !frame._wasContact){
+    logLine("warn","⚠ 碰撞接触：实际速度归零，目标指令保持。松油门后倒车脱离"+
+      (activeAdapter.holding?"（方块仍持有，未脱落）":""));
+    toast("碰撞：实际速度已归零，倒车脱离障碍");
+  }
+  frame._wasContact=contactNow;
   syncCarrierView(adapters["R-01"],dt,t);
   syncCarrierView(adapters["R-02"],dt,t);
   pulseLayer("ly-telemetry");
@@ -1212,14 +1610,13 @@ function frame(){
     $("speedVal").textContent=tm.actualSpeed.toFixed(1);
     $("speedBar").style.width=clamp(Math.abs(tm.actualSpeed)/core.speedLimit()*100,0,100)+"%";
     $("targetVal").textContent=tm.targetSpeed.toFixed(1)+" m/s";
-    $("actuatorVal").textContent=tm.actuator;
     $("contactLine").style.display=tm.contact?"block":"none";
     $("battVal").textContent=tm.battery.toFixed(0)+"%";
     $("battBar").style.width=tm.battery+"%";
     $("battBar").style.background=tm.battery<25?"linear-gradient(90deg,#e11d48,#fb7185)":"";
     $("posVal").textContent=tm.x.toFixed(1)+" / "+tm.z.toFixed(1);
-    $("limitVal").textContent=core.speedLimit().toFixed(1)+" m/s";
     $("headVal").textContent=tm.headingDeg.toFixed(0)+"°";
+    $("headVal2").textContent=tm.headingDeg.toFixed(0)+"°";
     $("needle").style.transform="rotate("+tm.headingDeg+"deg)";
     $("ageVal").textContent=core.state==="ACTIVE"?Math.max(0,Math.round(now-core.lastMoveAt))+" ms":"—";
     ["ly-input","ly-intent","ly-core","ly-adapter","ly-telemetry"].forEach(function(id){
@@ -1320,10 +1717,116 @@ function runSelfTests(render){
     for(var i=0;i<200;i++) f.b.step(0.016,[]);
     var tm=f.b.telemetry();
     check("P1 异构载体能力识别与独立反馈",
-      !grabR01&&cruiseR01&&grabR02&&tm.carrierId==="R-02"&&tm.grip>0.9&&
+      !grabR01&&cruiseR01&&grabR02&&tm.carrierId==="R-02"&&
+      Math.abs(tm.armActual.reach-2.0)<0.05&&Math.abs(tm.armActual.height-0.45)<0.05&&
       f.a.capabilities.arm===false&&f.b.capabilities.arm===true,
-      "R-01(四轮+桅杆) grab 被拒："+rej+"\nR-02(六轮+机械臂) grab 接受，夹爪反馈 grip="+
-      Math.round(tm.grip*100)+"%，限速 R-01 "+f.a.capabilities.maxSpeed+" / R-02 "+f.b.capabilities.maxSpeed+" m/s");
+      "R-01(四轮+桅杆) grab 被拒："+rej+"\nR-02(六轮+机械臂) grab 抓取位接受，末端实际 前"+
+      tm.armActual.reach.toFixed(2)+" 高"+tm.armActual.height.toFixed(2)+
+      " m（目标/实际分离反馈），限速 R-01 "+f.a.capabilities.maxSpeed+" / R-02 "+f.b.capabilities.maxSpeed+" m/s");
+  })();
+  /* ===== V0.2 机械搬运任务自测（隔离实例，与实车同一中枢/适配器/世界） ===== */
+  function freshTask(){
+    var b=new SixWheelArmAdapter(), w=new ManipulationWorld();
+    var c=new ControlCore(function(){});
+    c.attachWorld(w); c.attach(b);
+    c.dispatch(Intent.simple("Enable"));
+    return {c:c,b:b,w:w};
+  }
+  function stepAll(f,n,obs){
+    for(var i=0;i<n;i++){ f.b.step(0.016,obs||[]); f.c.updateWorld(0.016); }
+  }
+  function aimAtCube(f){
+    f.b.x=0; f.b.z=5; f.b.heading=Math.PI; f.b.speed=0;
+    f.c.dispatch(Intent.armTarget({reach:2.0,height:0.45,lateral:0}));
+    stepAll(f,220);
+  }
+  /* 6 远距离抓取拒绝 */
+  (function(){
+    var f=freshTask();   // 起点距方块 10m
+    f.c.dispatch(Intent.armPose("grab")); stepAll(f,220);
+    var d=f.c.cubeDistance();
+    var ok=f.c.dispatch(Intent.gripper("close"));
+    check("V0.2 远距离抓取拒绝",
+      !ok && f.b.gripperTarget===0 && !f.b.holding && f.c.task.farRejects===1,
+      "夹爪距方块 "+d.toFixed(2)+" m 时按抓取 → 拒绝，夹爪保持张开，持有=false\n原因："+f.c.lastRejection.reason);
+  })();
+  /* 7 抓空不显示持有 + 恢复 */
+  (function(){
+    var f=freshTask();
+    f.b.x=0; f.b.z=5.65; f.b.heading=Math.PI;
+    f.c.dispatch(Intent.armTarget({reach:2.0,height:0.45,lateral:0})); stepAll(f,220);
+    var d=f.c.cubeDistance();
+    var closed=f.c.dispatch(Intent.gripper("close")); stepAll(f,60);
+    var emptyOk=closed && f.b.gripper>0.9 && !f.b.holding && !f.w.cube.held;
+    var recovered=f.c.dispatch(Intent.gripper("open")) && f.b.gripperTarget===0;
+    check("V0.2 抓空明确反馈且不显示持有",
+      emptyOk&&recovered&&f.c.task.emptyGrasps===1,
+      "夹爪距方块 "+d.toFixed(2)+" m（0.60~1.00）闭合 → 抓空，夹爪 "+Math.round(f.b.gripper*100)+
+      "% 但持有=false；松开后可重新对准（恢复路径通）");
+  })();
+  /* 8 正常抓取 + 搬运随夹爪 + 超范围拒绝 */
+  (function(){
+    var f=freshTask(); aimAtCube(f);
+    var d0=f.c.cubeDistance();
+    var grabbed=f.c.dispatch(Intent.gripper("close")); stepAll(f,60);
+    var holdOk=grabbed&&f.b.holding&&f.w.cube.held;
+    var before=f.b.armTarget.reach;
+    var oor=f.c.dispatch(Intent.armTarget({reach:3.5,height:0.45,lateral:0}));
+    var oorOk=!oor&&f.b.armTarget.reach===before;
+    f.c.dispatch(Intent.armTarget({reach:1.5,height:1.9,lateral:0})); stepAll(f,160);
+    var cubeZ0=f.w.cube.z;
+    for(var i=0;i<110;i++){ f.c.dispatch(Intent.move(1,0)); f.b.step(0.016,[]); f.c.updateWorld(0.016); }
+    var g=f.c.gripperWorld();
+    var followOk=f.b.holding&&Math.abs(f.w.cube.x-g.x)<0.01&&Math.abs(f.w.cube.z-g.z)<0.01&&f.w.cube.z<cubeZ0-2;
+    check("V0.2 正常抓取、搬运随夹爪、超范围拒绝",
+      holdOk&&oorOk&&followOk,
+      "对准距离 "+d0.toFixed(2)+" m 抓取成功持有=true；末端目标前伸 3.5m 超工作空间被拒且目标不变；\n"+
+      "行驶搬运后方块 z "+cubeZ0.toFixed(2)+"→"+f.w.cube.z.toFixed(2)+"，与夹爪位置偏差 <0.01m（随夹爪）");
+  })();
+  /* 9 释放脱离 + 放置判定（区外不通过 / 区内通过） */
+  (function(){
+    var f=freshTask(); aimAtCube(f);
+    f.c.dispatch(Intent.gripper("close")); stepAll(f,60);
+    var relOut=f.c.dispatch(Intent.gripper("open")); stepAll(f,80);
+    var outOk=relOut&&!f.b.holding&&!f.w.cube.held&&!f.c.task.complete&&
+      f.c.task.lastPlacement&&!f.c.task.lastPlacement.inside&&Math.abs(f.w.cube.y-0.3)<0.01;
+    var outDist=f.c.task.lastPlacement?f.c.task.lastPlacement.dist:NaN;
+    /* 重新抓起，搬到放置区释放 */
+    f.c.dispatch(Intent.armTarget({reach:2.0,height:0.45,lateral:0})); stepAll(f,120);
+    var regrab=f.c.dispatch(Intent.gripper("close")); stepAll(f,60);
+    f.c.dispatch(Intent.armTarget({reach:1.5,height:1.9,lateral:0})); stepAll(f,160);
+    for(var i=0;i<420 && f.b.z>-3.4;i++){ f.c.dispatch(Intent.move(1,0)); f.b.step(0.016,[]); f.c.updateWorld(0.016); }
+    f.c.dispatch(Intent.simple("Stop")); stepAll(f,220);
+    f.c.dispatch(Intent.armTarget({reach:1.5,height:0.5,lateral:0})); stepAll(f,160);
+    var relIn=f.c.dispatch(Intent.gripper("open")); stepAll(f,80);
+    check("V0.2 释放脱离与放置判定（完整搬运流程）",
+      outOk&&regrab&&relIn&&f.c.task.complete&&f.c.task.lastPlacement.inside,
+      "作业区释放：方块脱离并落地，距放置区中心 "+outDist.toFixed(2)+" m → 判定不通过，可重抓；\n"+
+      "重抓后驾驶搬运至放置区释放：距中心 "+f.c.task.lastPlacement.dist.toFixed(2)+" m → 判定通过，任务完成（隔离实例全流程模拟，人工实操验收见任务面板计时）");
+  })();
+  /* 10 急停全停 + 碰撞反馈 */
+  (function(){
+    var f=freshTask(); aimAtCube(f);
+    f.c.dispatch(Intent.gripper("close")); stepAll(f,60);
+    f.c.dispatch(Intent.armTarget({reach:1.5,height:1.9,lateral:0.6}));
+    for(var i=0;i<40;i++){ f.c.dispatch(Intent.move(1,0)); f.b.step(0.016,[]); f.c.updateWorld(0.016); }
+    f.c.dispatch(Intent.simple("EStop"));
+    var arm0=JSON.stringify(f.b.armActual), grip0=f.b.gripper;
+    stepAll(f,90);
+    var frozen=JSON.stringify(f.b.armActual)===arm0&&f.b.gripper===grip0;
+    var armRejected=!f.c.dispatch(Intent.armTarget({reach:1,height:1,lateral:0}));
+    var estopOk=frozen&&armRejected&&f.c.cmd.throttle===0&&f.b.telemetry().targetSpeed===0&&f.b.holding;
+    /* 碰撞：复位重启后持方块撞障碍，实际归零、持有保持 */
+    settle(f.c,f.b);
+    f.c.dispatch(Intent.simple("Reset")); f.c.dispatch(Intent.simple("Enable"));
+    var obs=[{x:f.b.x,z:f.b.z-3,r:0.6}];
+    for(var j=0;j<300;j++){ f.c.dispatch(Intent.move(1,0)); f.b.step(0.016,obs); f.c.updateWorld(0.016); }
+    var tm=f.b.telemetry();
+    check("V0.2 急停全停与碰撞反馈",
+      estopOk&&tm.contact&&tm.actualSpeed===0&&tm.targetSpeed>4&&f.b.holding,
+      "搬运中急停：驱动目标归零、机械臂实际位置与夹爪冻结 1.44s 不变、末端指令被拒、持有保持；\n"+
+      "复位后持方块撞障碍：target="+tm.targetSpeed.toFixed(1)+" actual="+tm.actualSpeed.toFixed(1)+
+      " contact=true，方块未脱落");
   })();
   var passed=results.filter(function(r){return r.pass;}).length;
   var btn=$("btnSelftest");
@@ -1344,18 +1847,22 @@ buildScene();
 adapters["R-01"]=new WheeledAdapter();
 adapters["R-02"]=new SixWheelArmAdapter();
 core=new ControlCore(onCoreEvent);
-activeAdapter=adapters["R-01"];
+world=new ManipulationWorld();
+core.attachWorld(world);
+activeAdapter=adapters["R-02"];   // V0.2 任务载体：六轮+机械臂
 core.attach(activeAdapter);
+$("carrierA").classList.remove("on"); $("carrierB").classList.add("on");
 wireUI(); refreshUI(); runSelfTests(false);
 window.__cockpit={core:core,adapters:adapters,Intent:Intent,ControlCore:ControlCore,
   WheeledAdapter:WheeledAdapter,SixWheelArmAdapter:SixWheelArmAdapter,
+  ManipulationWorld:ManipulationWorld,world:world,
   switchCarrier:switchCarrier,handleInputLoss:handleInputLoss,runSelfTests:runSelfTests,
   getActive:function(){return activeAdapter;}};
-logLine("sys","控制中枢 V0.1 就绪 · "+activeAdapter.id);
+logLine("sys","控制中枢 V0.2 就绪 · "+activeAdapter.id+" 机械搬运任务");
 logLine("","等待 Enable 启动…");
 clock=new THREE.Clock();
 renderer.setAnimationLoop(frame);
-setTimeout(function(){ toast("点「启动 Enable」，再用 WASD 或左下摇杆驾驶巡行者"); },600);
+setTimeout(function(){ toast("V0.2 任务：点「启动」，驾驶 R-02 到橙色方块前停车，微调机械臂抓取，搬到绿色放置区释放"); },600);
 </script>
 </body>
 </html>
