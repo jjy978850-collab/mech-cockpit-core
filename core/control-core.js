@@ -1,79 +1,8 @@
 'use strict';
-// ===== 标准功能标注（control-core.js：裁决层）=====
-// 对外标准方法（下划线开头的是内部实现，外面不要直接调）：
-//   接入交接：attach(载体) 首次接入 / switchTo(载体) 换载体
-//   插件：    registerPlugin(插件) 注册业务插件 / disablePlugin(名) 禁用 /
-//             enablePlugin(名) 启用 / pluginSnapshot(名) 读插件状态快照
-//   发指令：  dispatchCommand(cmd) 正式入口 / dispatch(intent) 简易入口
-//   喂反馈：  onTelemetry(t) 遥测入口 / tick(now) 每帧看门狗
-//   链路：    onDisconnect() 断连自动停 / onReconnect() 重连不自动恢复 /
-//             inputLost() 输入丢失自动停
-//   查状态：  canOperate() 能否动 / telemetryFresh() 遥测是否新鲜 /
-//             targetSpeed() 目标速度 / telemetry() 遥测汇总 /
-//             checkInvariants() 不变量自检 /
-//             armPending()、gripperPending() 执行器是否还在动
-//             endEffectorWorld() 末端执行器世界位置（通用运动学）
-//   复位冻结：makeResetCommand() 造合法解锁指令 /
-//             freezeActuators() 冻结全部执行器
-//   测试用：  injectFault(code, label) 注入故障
-// 裁决顺序：dispatchCommand 先裁决指令能不能进（校验/过期/去重/断连，
-//   急停走安全通道），_dispatch 再按状态机与载体能力裁决能不能执行。
-// 载体适配器标准接口：id、capabilities，以及 safeInitialize()、
-//   apply(cmd)、telemetry()、clearFault()、setFault()、
-//   resetActuators()、freezeActuators()、poseTarget(pose)。
-// V0.5 业务解耦：核心只留通用件（协议/仲裁/状态机/遥测门/停止复位/
-//   能力适配/执行器期限冻结/去重/停止记录不变量/通用执行器通道）。
-//   业务（对象、距离门槛、区域、任务计数判定）全部在 plugins/ 里，
-//   经 registerPlugin 注册指令；执行仍走核心裁决，插件只能读受控
-//   快照、提交执行请求，不能改状态机/租约/锁存/目标/遥测/去重。
-// Pure JS control core: no DOM/Three/WebXR. Adapter interface:
-// {id,capabilities:{maxSpeed,arm,armRate,poses,workspace,actuator,label},apply(cmd),telemetry(),safeInitialize(),setFault(),clearFault(),resetActuators(),freezeActuators?(),poseTarget?(pose),x,z,heading,armActual,armTarget,gripper,gripperTarget,holding,halted,fault,sessionId,nowFn}
-// Safety semantics (M01-M07 fixes):
-// - Latches (estop/fault) survive attach/switch/reconnect; only Reset clears.
-// - Stop/disconnect/timeout/estop freeze ALL actuators (chassis+arm+gripper),
-//   arm holds position, holding preserved.
-// - No motion without fresh valid telemetry bound to carrier+session.
-//   Freshness uses the telemetry SAMPLE time (age <=500ms at reception and
-//   at use), assuming one shared monotonic clock (see protocol.js); an old
-//   sample received late never refreshes the motion permit.
-// - Arm and gripper goals have INDEPENDENT deadlines; one never overwrites
-//   the other.
-// - Stop records form a bounded MUTABLE diagnostic history (max 64, oldest
-//   evicted, records updated in place as a stop progresses / is superseded);
-//   it is NOT an immutable or audit ledger. Each splits request /
-//   target-zero / chassis-actual / actuator-actual / all-actual, and
-//   separately records post-request TELEMETRY feedback confirmation, which
-//   requires echoing the per-request stop nonce (causal barrier: a sample
-//   generated before the request cannot contain it, whatever its seq/at).
-//   Simulated instant freeze (target:=actual in the same tick) is labelled
-//   as such and is not claimed as real feedback.
-// - Future-dated telemetry never extends the permit (anchor=min(sample,
-//   receive)); clock rollback fails closed. Dedup cache full rejects new
-//   non-EStop commands instead of evicting ids inside their retention.
-// - EStop is an independent safety channel: never blocked by ordinary
-//   dedup (same id as a Move, full cache, expiry, disconnect). Its own
-//   replay log rejects re-presentation of the same EStop id inside the
-//   retention period (incl. after Reset); a new EStop id always latches.
-// - Reset does NOT inherit the expiry exemption (R5): it must be fresh
-//   and bound to the CURRENT latch generation (confirm:true + latchGen
-//   + resetNonce minted when the latch engaged). An expired, delayed,
-//   previous-generation or unconfirmed Reset never clears a latch.
-//   A failed Reset does not consume its safety id (retry same id once
-//   stopped); only a successful Reset is recorded in the replay log.
-//   Reset still bypasses ordinary dedup/full cache so latch recovery
-//   cannot be DoSed. Operator obtains binding via resetParams() /
-//   makeResetCommand() at issue time (telemetry exposes it on the
-//   operator channel).
-// - Stop confirmation lifecycle (R6): each record binds carrierId +
-//   sessionId and an immutable frozen arm/gripper target snapshot taken
-//   at the stop request (after freeze for _stopAll). Feedback confirms
-//   only against that snapshot, never the mutable current target.
-//   Resuming motion (Move/SetArmTarget/SetArmPose/Gripper), plugin reset,
-//   or a session switch (Reset/Reconnect/carrier switch) supersedes any
-//   unconfirmed record; a later nonce sample cannot confirm it. Every
-//   valid explicit Stop creates its own record, stationary ones marked
-//   alreadyStopped / ALREADY_STOPPED. Legacy telemetry `grip` is
-//   ignored; canonical `gripper` is strictly validated if present.
+// 职责：通用控制裁决（仲裁/状态机/安全门/插件宿主），不含业务。
+// 入口：attach/switchTo、dispatchCommand、onTelemetry/tick、registerPlugin。
+// 安全：急停独立通道；锁存仅绑定当前代际的 Reset 可解；无新鲜遥测不运动。
+// 安全：旧租约/旧指令/旧反馈不复活；插件副作用统一经核心裁决。
 const {ERR,command,fault,event,validateCommand,validateTelemetry}=require('./protocol');
 const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 const TELEMETRY_FRESH_MS=500, MOVE_TIMEOUT_MS=300, STOPPED_EPS=0.05;
@@ -82,7 +11,7 @@ class ControlCore{
  constructor(opts={}){this.now=opts.now||(()=>Date.now());this.onEvent=opts.onEvent||(()=>{});
   this.state='OFFLINE';this.adapter=null;this.fault=null;this.estop=false;this.cmd={throttle:0,steer:0};
   this.lastMoveAt=0;this.lastRejection=null;
-  this.plugins=new Map();this.pluginActions=new Map(); // V0.5 插件宿主
+  this.plugins=new Map();this.pluginActions=new Map();
   this.seen=new Map(); // id -> retainUntil (M06 lifecycle: TTL + capacity)
   this.estopSeen=new Map(); // R4 safety-channel replay log: EStop id -> retainUntil
   this.latchGeneration=0;this.resetNonce=null; // R5 current latch binding
@@ -97,20 +26,14 @@ class ControlCore{
   this._invariantActive=new Set();this.lastInvariantBreaches=[];this.invariantBreachLog=[];
   this.lastTelemetrySampleAgeMs=null;
   this._initialized=false;
-  // V0.4 控制权仲裁（学习标注）：来源类型由宿主注册表绑定，
-  // 优先级固定 Manual3>AI2>Script1，指令自声明不采信。
+  // 控制权仲裁：注册表绑定来源，Manual3>AI2>Script1，自声明不采信。
   this.sources=Object.assign({'local-manual':'Manual','ai-1':'AI','script-1':'Script'},opts.sources||{});
   this.lease=null;this.pendingHandover=null;this.leaseGeneration=0;
   this.arbitrationEvents=[];this._arbClockHigh=-Infinity;
   this.handoverTimeoutMs=opts.handoverTimeoutMs??3000;
   this.manualLeaseTtlMs=opts.manualLeaseTtlMs??600000;}
- // ===== V0.5 插件宿主（通用件）=====
- // 插件形状：{name, actions:{动作名:{validate(params)->{ok,reason?},
- //   execute(ctx,params,cmd)->{ok,code,detail}}}, requires?(capabilities)->bool,
- //   snapshot?(), onEvent?(type,ctx), onTick?(ctx)}
- // 插件只能读受控快照、提交执行请求；ctx 不暴露核心/适配器本体，
- // 改状态机/租约/锁存/目标/遥测/去重无入口。执行仍经核心裁决：
- // 业务指令与普通指令同走租约门/状态机/遥测门/去重/断连门。
+ // 插件宿主：插件只注册指令、读受控快照、提交执行请求；
+ // 执行仍经核心裁决（租约/状态机/遥测/去重/断连门）。
  registerPlugin(plugin){
   if(!plugin||typeof plugin.name!=='string'||!plugin.name||
      !plugin.actions||typeof plugin.actions!=='object')
@@ -189,14 +112,8 @@ class ControlCore{
    endEffector:this.endEffectorWorld(),
    armPending:this.armPending(),gripperPending:this.gripperPending()};
   return this._deepFreeze(snap);}
- // 插件 ctx 单次可撤销（V0.5 复验 P1）：每次调用（动作 execute /
- // onEvent / onTick）独立 token，绑定插件条目、来源、原租约
- // （leaseId+generation+owner）、载体实例与 session；调用结束
- // finally 立即撤销。插件长期持有旧 ctx 也写不了：所有有副作用
- // 方法统一经 _pluginEffect -> _pluginAdjudicate 裁决，逐项查
- // 调用有效期/插件启用/原租约/来源/载体 session，再查状态门。
- // 生命周期钩子默认只读（快照可读），唯一例外是安全停止这一
- // 独立安全权限（不查租约/状态/遥测，但仍查 token/启用/绑定）。
+ // 插件 ctx 单次可撤销：绑定插件/来源/原租约/载体/session，结束即撤销；
+ // 副作用统一裁决；钩子默认只读，安全停止为例外。
  _pluginCtx(entry,cmd,kind){
   const core=this;
   const token={active:true,entry,kind,
@@ -254,12 +171,8 @@ class ControlCore{
     if(core.state==='ACTIVE')core.state='READY';
     token.safetyStopped=true;
     return{ok:true,code:0,detail:'stopped'};});},
-   // 执行器复位经核心裁决：普通复位要求未持有/执行器静止/停稳；
-   // 冻结复位（强制路径）若仍持有/运动/未停稳，必须先在本调用
-   // 内经安全停止。锁存/断连/租约变更一律拒绝（统一裁决点）。
-   // opts.supersedeStopReason 与复位同属一次原子提交：全部检查
-   // 通过、复位执行成功后才作废旧停止确认；复位被拒时未确认
-   // 停止记录原样保留，仍可接收后续反馈（不得先作废再复位）。
+   // 执行器复位经裁决：普通复位须未持有/静止/停稳，强制须先安全停止；
+   // supersede 与复位原子提交，被拒不作废旧停止确认。
    requestActuatorReset(opts={}){return core._pluginEffect(token,'reset',()=>{
     const a=core.adapter;
     if(!opts||typeof opts!=='object'||Array.isArray(opts)||
@@ -414,9 +327,8 @@ class ControlCore{
   return true;}
  _atStandstill(){return !!this.adapter&&
   Math.abs(this._adapterSpeed())<=STOPPED_EPS&&!this.armPending();}
- // 统一交接状态：无主不等于可授权。抢占、释放后申请、到期后申请
- // 只要未停稳都进同一 pendingHandover，先停旧意图（冻结目标、底盘
- // 归零），停稳才授予；期间普通指令 HANDOVER_PENDING，EStop 取消。
+ // 统一交接：无主不等于可授权，未停稳进 pendingHandover，停稳才授予；
+ // 交接期普通指令拒绝，EStop 取消待授予。
  _beginHandover(ownerId,ttl,now,fromOwnerId,stopReason){
   this._arbEvent(fromOwnerId?'preempt-start':'handover-start',
    {ownerId,fromOwnerId:fromOwnerId||null});
@@ -448,10 +360,8 @@ class ControlCore{
   if(claim.sourceType!==undefined&&claim.sourceType!==t)return true;
   if(claim.priority!==undefined&&claim.priority!==this._priorityOf(ownerId))return true;
   return false;}
- // 仲裁来源身份绑定：带 source 信封必须 source.ownerId===params.ownerId
- // （信封身份与申请/续租/释放主体一致，注册表再验类型）；无信封仅
- // 本地手动通道（params.ownerId 必须 local-manual），其余来源必须
- // 出示信封。冒充高优先级/他人租约一律 INVALID，不消费 commandId。
+ // 身份绑定：信封主体须与 params 一致，无信封仅本地手动；
+ // 冒充一律 INVALID，不消费 commandId。
  _arbIdentityError(p,cmd){
   if(cmd&&cmd.source){
    if(cmd.source.ownerId!==p.ownerId)
@@ -555,9 +465,7 @@ class ControlCore{
  resetParams(){return{confirm:true,latchGen:this.latchGeneration,resetNonce:this.resetNonce};}
  makeResetCommand(id,ttlMs=5000){return command('Reset',this.resetParams(),this.now(),ttlMs,id);}
  _newSession(a,reason='session-ended'){
-  // R6: session switch terminates unconfirmed stop confirmations bound
-  // to the old carrier/session; clear the ack nonce so new-session
-  // samples cannot echo it.
+  // 会话切换终止旧未确认停止确认并清 ack nonce。
   this._supersedeStopConfirmations(
    reason.startsWith('session-ended')?reason:'session-ended:'+reason);
   this.sessionId='sess-'+(++this.sessionCounter);
@@ -612,15 +520,8 @@ class ControlCore{
   if(typeof a.freezeActuators==='function')a.freezeActuators();
   else{this.freezeArm();this.freezeGripper();}
   this.armDeadline=0;this.gripperDeadline=0;}
- // M07/R3/R4: stop history is a bounded mutable diagnostic history (max
- // 64, oldest evicted, records updated in place); NOT an immutable ledger.
- // A new stop supersedes an incomplete earlier record (marked in place).
- // Actuator criterion: pending = arm/gripper target-actual >0.02. Freeze
- // in simulation sets target:=actual instantly -> basis
- // 'simulated-instant-freeze'. Real confirmation requires a telemetry
- // sample echoing this request's unpredictable stop nonce (causal
- // barrier) reporting chassis speed <=eps and arm/gripper actual within
- // eps of target; seq/at alone never confirm. Recorded separately.
+ // 停止记录：有界可变诊断历史（上限 64），非审计账本；
+ // 真实确认须遥测回显本次 stop nonce，模拟冻结如实标注。
  _supersedeStopConfirmations(reason){const now=this.now();let n=0;
   for(const r of this.stopHistory)
    if(r.feedbackConfirmedAt===null&&r.supersededAt===null){
@@ -657,10 +558,7 @@ class ControlCore{
    telemetrySeqAtRequest:this.lastSeq,
    feedbackConfirmedAt:null,feedbackStopMs:null,feedbackConfirmedSeq:null,
    supersededAt:null,supersededBy:null};
-  // R6 immutable frozen-target snapshot: _stopAll freezes actuators
-  // BEFORE _beginStop, so this is the frozen target; chassis-only
-  // _zero snapshots the unchanged goal. Later target changes (motion
-  // resumed) can never rewrite what this stop must confirm against.
+  // 冻结目标快照不可变：确认只对快照，不对可变当前目标。
   Object.defineProperties(rec,{
    frozenArmTarget:{value:(rec.hasArm&&a&&a.armTarget)
      ?Object.freeze({...a.armTarget}):null,enumerable:true},
@@ -720,10 +618,7 @@ class ControlCore{
    if(r.actualStoppedAt===null&&r.chassisActualStoppedAt!==null&&r.actuatorsActualStoppedAt!==null){
     r.actualStoppedAt=Math.max(r.chassisActualStoppedAt,r.actuatorsActualStoppedAt);
     r.actualStopMs=r.actualStoppedAt-r.requestedAt;}
-   // Feedback confirmation: causal nonce + same carrier/session +
-   // lifecycle still open + actuals at the FROZEN SNAPSHOT (R6), never
-   // the mutable current target. Legacy `grip` is ignored; only the
-   // canonical `gripper` field can confirm.
+   // 反馈确认：因果 nonce + 同载体/session + 实际值对冻结快照。
    if(sample&&r.feedbackConfirmedAt===null&&r.supersededAt===null&&
       sameBinding&&sample.carrierId===r.carrierId&&
       sample.sessionId===r.sessionId&&
@@ -745,25 +640,8 @@ class ControlCore{
  reject(cmd,code,reason){this.lastRejection={type:(cmd&&(cmd.action||cmd.type))||'?',code,reason,at:this.now()};
   this.onEvent(event('rejected',cmd&&cmd.id,reason));return{ok:false,code,reason};}
  ok(cmd,detail){this.onEvent(event('accepted',cmd&&cmd.id,detail));return{ok:true,code:0,detail};}
- // Protocol entry: M06 validate -> expiry -> dedup -> disconnect gate.
- // Invalid/expired messages never mutate state and do NOT consume the id.
- // R3 dedup capacity: duplicate check BEFORE any capacity handling; ids
- // inside retention are NEVER evicted to make room. Cache full (after
- // pruning expired ids) rejects new commands with DEDUP_FULL and does not
- // consume the id.
- // R4 EStop safety channel: EStop bypasses ordinary dedup entirely (same
- // id as a prior Move, full cache, expiry, disconnect never block it).
- // Replay policy: presented EStop ids are kept in a dedicated safety log
- // for the retention period; re-presenting the same EStop id inside the
- // period (incl. after Reset, incl. expired envelope) is rejected as
- // DUPLICATE and does not re-latch. A new EStop id always latches. The
- // safety log is bounded; when full the oldest EStop id is evicted (an
- // EStop is never refused for capacity), so replaying an evicted/expired
- // EStop id re-latches -- fail-safe direction, documented in issues.md.
- // R5 Reset: bypasses ordinary dedup/full cache only. Expiry applies,
- // latch-generation binding is enforced in _dispatch, and the safety id
- // is recorded ONLY on success -- a failed Reset (not stopped, stale,
- // expired) never consumes its id, so the operator can retry it.
+ // 入口顺序：校验→过期→去重→断连门；非法/过期不消费 id。
+ // 去重保护期内 id 不淘汰、满则拒绝；急停走安全通道，Reset 失败不消费 id。
  _pruneSeen(now){for(const[id,until]of this.seen)if(until<now)this.seen.delete(id);
   for(const[id,until]of this.estopSeen)if(until<now)this.estopSeen.delete(id);
   for(const[id,e]of this.executedIds)if(e.retainUntil<now)this.executedIds.delete(id);}
@@ -852,7 +730,7 @@ class ControlCore{
     this.estopSeen.set(ownerId+':Reset:'+cmd.id,retainUntil);}}
   return res;
  }
- // Legacy intent entry (Web page compatibility)
+ // 简易入口（页面兼容）。
  dispatch(intent){if(!intent||!intent.type)return false;
   const c=command(intent.type,intent,this.now(),intent.ttlMs??300);c.params=intent;
   return this.dispatchCommand(c).ok;}
@@ -943,9 +821,7 @@ class ControlCore{
   if(this.adapter&&next.id===this.adapter.id)return this.reject(cmd,ERR.ILLEGAL_STATE,'same carrier');
   if(this.state==='FAULT'||this.fault)return this.reject(cmd,ERR.LATCHED,'fault latched');
   if(this.adapter&&this.adapter.holding)return this.reject(cmd,ERR.ILLEGAL_STATE,'holding, no switch');
-  // R7: actuator motion refuses + freezes BOTH actuators and zeroes the
-  // chassis cmd (same _stopAll as the not-stopped refusal below);
-  // carrier/session unchanged. Retry once frozen and chassis stopped.
+  // 执行器运动中拒绝切换：双冻结、底盘归零，停稳后重试。
   if(this.armPending()){this._stopAll('switch-refused');
     if(this.state==='ACTIVE')this.state='READY';
     return this.reject(cmd,ERR.ILLEGAL_STATE,
@@ -954,9 +830,7 @@ class ControlCore{
   if(old&&Math.abs(old.telemetry().actualSpeed)>0.15){this._stopAll('switch-refused');
     if(this.state==='ACTIVE')this.state='READY';
     return this.reject(cmd,ERR.ILLEGAL_STATE,'old carrier not stopped, stop issued');}
-  // R7 handover quiesce BEFORE swap: freeze old targets to actual
-  // (sub-eps residual included), zero cmd, clear deadlines/nonce, park
-  // halted -- the old carrier executes no legacy target afterwards.
+  // 交接先静置旧载体：冻结目标、归零、清期限/nonce、停放。
   if(old){this.freezeActuators();
    old.apply({throttle:0,steer:0});old.cmd={throttle:0,steer:0};
    old.stopAckNonce=null;old.halted=true;}
@@ -1006,13 +880,7 @@ class ControlCore{
   const stored={...t};delete stored.grip;this.lastTelemetry=stored;
   this.lastTelemetrySampleAgeMs=v.sampleAgeMs;
   this._checkActualStop(receivedAt,stored);return true;}
- // Independent invariant monitor (M10/R3): counts safety invariant breach
- // EPISODES (a persisting breach counts once until it clears), separate
- // from test assertion failures. Categories: live cmd while latched /
- // disconnected / not operable; telemetry permit anomaly (future anchor,
- // stale sample accepted, session mismatch); duplicate execution;
- // actuator out-of-bounds or deadline overdue beyond grace; holding vs
- // world inconsistency.
+ // 独立不变量监测：按 episode 计数，与断言失败分离。
  checkInvariants(now=this.now()){const a=this.adapter;const breaches=[];
   const liveCmd=!!(this.cmd.throttle||this.cmd.steer);
   if(liveCmd&&(this.estop||this.fault||!this.connected||!this.canOperate()))

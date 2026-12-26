@@ -433,20 +433,9 @@ window.addEventListener("error",function(e){
   b.textContent="运行错误："+(e.message||e.type);
 });
 /* ================================================================
-   中央驾驶舱控制中枢 V0.1
-   模块划分（与对接文档一一对应，迁移时按模块搬）：
-     Intent        意图指令层
-     ControlCore   控制核心（状态机 / 限速 / 过期 / 锁存）
-     Adapters      IMachineAdapter 的两个载体实现
-     CockpitInput  驾驶舱输入层
-     SceneView     Three.js 表现层（可整体替换为 Unity/UE）
-   ================================================================ */
+   /* 中央驾驶舱：Intent 意图 / ControlCore 裁决 / Adapters 载体 / SceneView 表现。 */
 
-/* ---------------- ② 意图指令层 ---------------- */
-/* 协议 v3（与 core/protocol.js 同步）：kind/version/id/issuedAt/expiry。
-   时钟契约：performance.now() 单一单调时钟；采样最多超前 1000ms，
-   超前采样不延长许可（锚点=min(采样,接收)），旧采样不刷新许可，
-   时钟回拨（年龄为负）判不新鲜、fail closed。 */
+/* 协议 v3：共享单调时钟；未来采样不延长许可，回拨判不新鲜。 */
 var _intentSeq=0;
 function _intent(type,ttlMs,fields){
   var now=performance.now(), o={kind:"Command",version:3,id:"cmd-"+(++_intentSeq),
@@ -460,7 +449,6 @@ var Intent = {
   },
   simple: function(type){ return _intent(type,300,{}); },
   armPose: function(pose){ return _intent("SetArmPose",1000,{pose:pose}); },
-  /* V0.2：末端目标（载体局部坐标：reach 前伸 / height 高度 / lateral 横移，单位 m） */
   armTarget: function(t){ return _intent("SetArmTarget",1000,
     {target:{reach:t.reach, height:t.height, lateral:t.lateral}}); },
   gripper: function(action){ return _intent("Gripper",1000,{action:action}); },
@@ -469,7 +457,6 @@ var Intent = {
      在发出时刻从中枢读取；旧代际/过期/未确认 Reset 绝不解新锁存。 */
   reset: function(core){ return _intent("Reset",5000,
     {confirm:true,latchGen:core.latchGeneration,resetNonce:core.resetNonce}); },
-  /* V0.4 控制权仲裁意图：身份由注册表绑定，自声明类型/优先级不采信 */
   /* 仲裁信封身份绑定：source.ownerId 必须与 params ownerId 一致；
      无信封仅本地手动通道（核心裁决），Intent 构造默认带信封。 */
   acquire: function(ownerId,ttlMs){ var i=_intent("AcquireControl",1000,
@@ -486,14 +473,8 @@ var Intent = {
 function clamp(v,a,b){ return Math.max(a,Math.min(b,v)); }
 function lerp(a,b,t){ return a+(b-a)*t; }
 
-/* ---------------- ③ 控制核心 ----------------
-   只认 Intent 与 IMachineAdapter，不认识任何具体载体。
-   状态机: OFFLINE --Enable--> READY --Move--> ACTIVE
-           ACTIVE --Stop/超时/输入丢失--> READY
-           任意 --急停--> STOPPED(锁存) --停稳复位--> OFFLINE --Enable--> READY
-           READY/ACTIVE --故障--> FAULT(锁存) --停稳复位--> OFFLINE
-           READY/ACTIVE --Disable--> OFFLINE；锁存时 Disable/切换/普通指令均不可绕过
-           非法转换一律拒绝并记录 lastRejection（首屏常显原因）          */
+/* 控制核心：只认 Intent 与载体适配器，不认识具体载体。
+   状态机 OFFLINE→READY→ACTIVE；急停/故障锁存，停稳复位回 OFFLINE，非法转换拒绝。 */
 function ControlCore(onEvent){
   this.state = "OFFLINE";
   this.adapter = null;
@@ -532,9 +513,7 @@ ControlCore.prototype._mintLatch=function(){
     ((globalThis.crypto&&crypto.randomUUID)?crypto.randomUUID()
      :Math.random().toString(36).slice(2)+Date.now().toString(36));
 };
-/* ===== V0.5 插件宿主（与 Node core 同步）=====
-   业务插件只能注册指令、读受控快照、提交执行请求、维护自己状态；
-   不能改状态机/租约/锁存/目标/遥测/去重。执行仍经核心裁决。 */
+/* 插件宿主：插件只注册指令、读受控快照、提交执行请求，执行经核心裁决。 */
 ControlCore.prototype.registerPlugin=function(plugin){
   if(!plugin||typeof plugin.name!=="string"||!plugin.name||
      !plugin.actions||typeof plugin.actions!=="object")
@@ -625,10 +604,7 @@ ControlCore.prototype._pluginSnapshot=function(){
     armPending:this._armPending(),gripperPending:this._gripperPending()};
   return this._deepFreeze(snap);
 };
-/* 插件 ctx 单次可撤销（V0.5 复验 P1，与 Node core 同步）：每次
-   调用独立 token 绑定条目/来源/原租约/载体实例/session，结束
-   finally 立即撤销；一切副作用统一经 _pluginEffect 裁决。
-   钩子默认只读，安全停止为独立安全权限。 */
+/* 插件 ctx 单次可撤销：绑定来源/原租约/载体/session，结束即撤销；钩子只读。 */
 ControlCore.prototype._pluginCtx=function(entry,intent,kind){
   var core=this;
   var token={active:true,entry:entry,kind:kind,
@@ -695,9 +671,7 @@ ControlCore.prototype._pluginCtx=function(entry,intent,kind){
         token.safetyStopped=true;
         return {ok:true,code:0,detail:"stopped"};
       }); },
-    /* opts.supersedeStopReason 与复位单次原子提交（与 Node 同步）：
-       全部检查通过、复位成功后才作废旧停止确认；复位被拒时
-       未确认停止记录保留，仍可接收后续反馈。 */
+    /* supersede 与复位原子提交：被拒不作废旧停止确认。 */
     requestActuatorReset:function(opts){
       return core._pluginEffect(token,"reset",function(){
         opts=opts||{};
@@ -1082,10 +1056,7 @@ ControlCore.prototype.telemetryFresh=function(now){
   var age=now-this.lastTelemetryAt;
   return age>=0 && age<=500;   // 负年龄（未来锚点/时钟回拨）不新鲜
 };
-/* 遥测入口校验（与 core/protocol.js validateTelemetry 同步）：
-   kind/version/载体/会话/序号单调/state/pos/holding/actualSpeed/
-   targetSpeed/gripper/armActual 字段与范围/采样年龄。
-   旧采样拒绝且不刷新许可、不消费序号；未来采样锚点=min(采样,接收)。 */
+/* 遥测校验：绑载体/session、序号单调、字段严格；旧采样不刷新许可。 */
 ControlCore.prototype.onTelemetry=function(t){
   if(!this.connected||!this.adapter||!t||typeof t!=="object") return false;
   if(t.kind!=="Telemetry"||t.version!==3) return false;
@@ -1191,11 +1162,8 @@ ControlCore.prototype._zeroCmd = function(){
   this.cmd = {throttle:0, steer:0};
   if(this.adapter) this.adapter.apply(this.cmd);
 };
-/* 停止记录（与 canonical core 同步）：有界可变诊断历史（上限 64，
-   最旧淘汰，记录随停止进展原地更新/supersede 标记），不是不可变账本。
-   模拟瞬时冻结（target:=actual）如实标注；真实确认须样本回显本次
-   请求的 stop nonce（因果屏障，请求前样本无法伪造）且底盘+执行器
-   停稳，单独记 feedbackConfirmedAt/feedbackStopMs。 */
+/* 停止记录：有界可变诊断历史（上限 64），非审计账本；
+   真实确认须回显本次 stop nonce，模拟冻结如实标注。 */
 ControlCore.prototype._adapterSpeed=function(){
   var a=this.adapter; if(!a) return 0;
   if(typeof a.speed==="number") return a.speed;
@@ -1355,9 +1323,7 @@ ControlCore.prototype.onReconnect=function(){
   else if(this.state==="ACTIVE") this.state="READY";
   this._notifyPlugins("reconnect");
 };
-/* 独立不变量监测（与 canonical core 同步）：违规按 episode 计数，
-   与测试断言失败分离。类别：锁存/断连下残留指令、遥测许可异常、
-   重复执行、执行器越界/超期、插件业务不变量。 */
+/* 独立不变量监测：按 episode 计数，与断言失败分离。 */
 ControlCore.prototype.checkInvariants=function(now){
   now=(now===undefined?performance.now():now);
   var a=this.adapter, breaches=[];
@@ -1537,15 +1503,8 @@ ControlCore.prototype.dispatch = function(intent){
     }
     return ares.ok;
   }
-  /* R4 安全通道：EStop 不受普通去重拦截（与 Move 同 id、缓存满、
-     过期、断连均不阻断）。重放策略：安全 id（action:id）记入专用
-     安全日志，保留窗内重放（含复位后急停、过期信封）拒绝且不重新
-     锁存；新 id 永远生效。安全日志有界，满时淘汰最旧安全 id（安全
-     指令永不因容量被拒），被淘汰/过期急停 id 重放会重新锁存
-     （失效安全方向）。
-     R5 Reset：只豁免普通去重/满缓存（锁存恢复不可被堵死），不豁免
-     过期，且必须绑定当前锁存代际（_dispatchSwitch 校验）；失败不
-     消费安全 id（停稳后同 id 可重试），成功才记入安全日志。 */
+  /* 安全通道：急停不受普通去重/过期/断连阻断，保留窗内同 id 重放拒绝；
+     Reset 只豁免普通去重，须未过期且绑当前锁存代际，失败不消费 id。 */
   /* 核心层不隐式授权：无租约 Enable 一律 NO_LEASE（与 Node 一致）。
      页面便捷在 UI 层显式申请本地租约后再 Enable（enableLocal）。 */
   if(intent.type==="EStop"){
@@ -1695,18 +1654,8 @@ ControlCore.prototype._dispatchSwitch = function(intent){
   }
   return this.reject(intent,"未知指令类型");
 };
-/* 载体切换交接协议（中枢级，不可由 UI 绕过，与 Node core 统一 R7）：
-   ① 无载体/同载体/故障锁存/持有时拒绝，无冻结副作用；
-   ② 机械臂或夹爪运动中（目标-实际>0.02）拒绝切换，并冻结双执行器
-      于实际位置 + 底盘指令归零（_stopAll switch-refused，ACTIVE→READY），
-      载体/会话不变，持有保持；冻结后重试须底盘实际速度≤0.15，
-      未停稳拒绝同样 _stopAll 停车；
-   ③ 交接成功先静置旧载体再换：双目标冻结于实际（含 ≤0.02 残差）、
-      指令归零、期限/nonce 清除、halted 停放（重新 attach 安全初始化
-      才解除），旧载体之后 step 不执行任何遗留目标；
-   ④ 新载体安全初始化，不继承危险状态；急停锁存跨载体保持
-      （新载体 halted），新载体自带故障则如实进入 FAULT；
-   ⑤ 交接后为 OFFLINE（或 STOPPED 锁存），必须重新 Enable。 */
+/* 载体切换：运动/未停稳拒绝并冻结；交接先静置旧载体，锁存跨载体保持，
+   交接后回 OFFLINE（或锁存），须重新 Enable。 */
 ControlCore.prototype.switchTo = function(next){
   var intent={type:"SwitchCarrier"};
   this._advanceArbitration(); this._cancelPending("carrier-switch");

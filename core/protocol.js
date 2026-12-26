@@ -1,39 +1,14 @@
 'use strict';
-// ===== 标准功能标注（protocol.js：契约层）=====
-// 对外标准函数（共 7 个，文件末尾 module.exports 为准）：
-//   command(action, params, now, ttlMs, id)  造指令
-//   telemetry(seq, state, pos, holding, extra) 造遥测
-//   capability(carrierId, caps)              声明载体能力
-//   fault(code, reason)                      造故障消息
-//   event(type, commandId, detail)           造事件消息
-//   validateCommand(cmd, now)                校验指令结构与参数
-//   validateTelemetry(t, ctx)                校验遥测与样本新鲜度
-// 核心标准指令见下方 ACTIONS：Enable 使能 / Disable 失能 /
-//   Stop 停止 / EStop 急停锁存 / Reset 解锁复位 / Move 移动 /
-//   SetArmPose 机械臂姿态 / SetArmTarget 机械臂目标点 /
-//   AcquireControl/RenewControl/ReleaseControl 控制权仲裁。
-// V0.5 业务指令不在本层：由插件注册，核心只校验信封结构。
-// 本层只查结构；过期与去重的真正执行在 control-core 的
-//   dispatchCommand，不在本文件。
-// Unified protocol: units m, m/s, ms; version 3.
-// M06: runtime validation at the single entry point. Invalid messages are
-// rejected without mutating core state.
-// Clock contract (R3): command/telemetry timestamps and the core clock
-// share one monotonic time base. A telemetry sample may be at most
-// CLOCK_SKEW_MS ahead of reception (bounded clock skew); beyond that it is
-// rejected. A future-dated sample NEVER extends the motion permit: the
-// permit anchor is min(sample `at`, receive time), so freshness expires
-// TELEMETRY_MAX_AGE_MS after reception at the latest. A sample older than
-// TELEMETRY_MAX_AGE_MS at reception is stale. Clock rollback (now earlier
-// than the anchor) makes telemetry not fresh: fail closed.
+// 职责：指令/遥测契约与结构校验（单位 m、m/s、ms，版本 3）。
+// 入口：command/telemetry/capability/fault/event、validateCommand/validateTelemetry。
+// 安全：非法消息不改状态、不消费 id；过期与去重由核心执行。
+// 安全：共享单调时钟；未来采样不延长许可，回拨判不新鲜。
 const VERSION=3;
 const TELEMETRY_MAX_AGE_MS=500;
 const ERR={OK:0,EXPIRED:1001,DUPLICATE:1002,UNSUPPORTED:1003,ILLEGAL_STATE:1004,LATCHED:1005,OUT_OF_WORKSPACE:1006,DISCONNECTED:1009,STALE_TELEMETRY:1010,INVALID:1011,NO_TELEMETRY:1012,DEDUP_FULL:1013,PLUGIN_DISABLED:1022,PLUGIN_ERROR:1023,PLUGIN_CTX_STALE:1024,PLUGIN_READONLY:1025,
- // V0.4 控制权仲裁拒绝码（学习标注：拒绝原因可机读，不只看文本）
  NO_LEASE:1014,NOT_OWNER:1015,LEASE_EXPIRED:1016,LEASE_STALE:1017,
  PRIORITY:1018,HANDOVER_PENDING:1019,UNKNOWN_SOURCE:1020,ALREADY_OWNER:1021};
-// V0.5: core actions only. Business actions are registered by plugins
-// and passed in via validateCommand's pluginActions argument.
+// 核心指令集；业务指令由插件注册传入。
 const ACTIONS=new Set(['Enable','Disable','Stop','EStop','Reset','Move','SetArmPose','SetArmTarget','AcquireControl','RenewControl','ReleaseControl']);
 const MAX_TTL_MS=60000, CLOCK_SKEW_MS=1000;
 let _id=0;
@@ -45,9 +20,7 @@ function event(type,commandId,detail){return{kind:'Event',version:VERSION,type,c
 const isObj=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const fin=(v,a,b)=>typeof v==='number'&&Number.isFinite(v)&&v>=a&&v<=b;
 function bad(reason){return{ok:false,code:ERR.INVALID,reason};}
-// Returns {ok:true} or {ok:false,code,reason}. Expiry staleness is NOT checked
-// here (core handles it, EStop only exempt -- Reset is NOT expiry-exempt);
-// structural expiry sanity is.
+// 只查结构；过期由核心执行（仅 EStop 豁免，Reset 不豁免）。
 function validateCommand(cmd,now,pluginActions){
  if(!isObj(cmd))return bad('command not an object');
  if(cmd.kind!=='Command')return bad('kind must be Command');
@@ -57,9 +30,7 @@ function validateCommand(cmd,now,pluginActions){
  const isPluginAction=!!pluginActions&&(typeof pluginActions.has==='function'?pluginActions.has(cmd.action):!!pluginActions[cmd.action]);
  if(!ACTIONS.has(cmd.action)&&!isPluginAction)return{ok:false,code:ERR.UNSUPPORTED,reason:'unknown action '+cmd.action};
  if(!isObj(cmd.params))return bad('params must be an object');
- // V0.4 来源信封（可选）：ownerId 必填字符串；leaseId/generation 为
- // 租约凭证。sourceType/priority 若出现只作一致性检查，绝不采信
- // 自声明（注册表绑定在 control-core 裁决）。
+ // 来源信封：自声明类型/优先级不采信，注册表在核心绑定。
  if(cmd.source!==undefined){
   if(!isObj(cmd.source))return bad('source must be an object');
   if(typeof cmd.source.ownerId!=='string'||!cmd.source.ownerId||cmd.source.ownerId.length>64)
@@ -128,10 +99,7 @@ function validateCommand(cmd,now,pluginActions){
  }
  return{ok:true};
 }
-// ctx: {carrierId, sessionId, now}. Source/session binding is M04.
-// Unknown fields are ignored, including legacy `grip` (R6): the
-// canonical gripper field is `gripper`, strictly validated if present;
-// `grip` is never normalized into it on either Node or page.
+// 遥测须绑当前载体/session；legacy grip 忽略，不规范化。
 function validateTelemetry(t,ctx={}){
  if(!isObj(t))return bad('telemetry not an object');
  if(t.kind!=='Telemetry')return bad('kind must be Telemetry');
