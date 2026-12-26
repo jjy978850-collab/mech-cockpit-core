@@ -5,7 +5,8 @@
 const {CubeWorld,createCubeWorldPlugin}=require('./cube-world');
 const {createManipulationPlugin}=require('./manipulation');
 const {createTransportTaskPlugin}=require('./transport-task');
-function installTransportPlugins(core,world=new CubeWorld()){
+const {createPatrolPlugin}=require('./patrol');
+function installTransportPlugins(core,world=new CubeWorld(),opts={}){
  const cubeWorld=createCubeWorldPlugin(world);
  let transport=null;
  const manipulation=createManipulationPlugin({world,
@@ -13,11 +14,13 @@ function installTransportPlugins(core,world=new CubeWorld()){
  transport=createTransportTaskPlugin({world});
  const cap=core.adapter&&core.adapter.capabilities;
  const armCapable=!cap||(cap.arm&&cap.gripper!==false);
- const results={cubeWorld:core.registerPlugin(cubeWorld)};
+ const patrol=createPatrolPlugin({obstacles:opts.obstacles||[]});
+ const results={cubeWorld:core.registerPlugin(cubeWorld),
+  patrol:core.registerPlugin(patrol)};
  if(armCapable){
   results.manipulation=core.registerPlugin(manipulation);
   results.transport=core.registerPlugin(transport);}
- return{world,cubeWorld,manipulation,transport,results,
+ return{world,cubeWorld,manipulation,transport,patrol,results,
   task:()=>transport.state,
   cubeDistance:()=>manipulation.cubeDistance(core._pluginSnapshot())};
 }

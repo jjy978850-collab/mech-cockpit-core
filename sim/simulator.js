@@ -73,15 +73,22 @@ if(require.main===module){
  const {installTransportPlugins}=require('../plugins/compose');
  const {command}=require('../core/protocol');
  let now=0;const core=new ControlCore({now:()=>now});
- const sim=new SimCarrier('R-02');core.attach(sim);installTransportPlugins(core);
+ const sim=new SimCarrier('R-02');core.attach(sim);
+ const plugins=installTransportPlugins(core,undefined,{obstacles:sim.obstacles});
  core.onTelemetry(sim.telemetry());
  const send=(a,p={},ttl=1000)=>core.dispatchCommand(command(a,p,now,ttl));
  send('Enable');
- console.log('simulator demo: drive forward 2s');
- for(let i=0;i<40;i++){now+=50;send('Move',{throttle:0.6,steer:0});sim.step(0.05);core.tick(now);core.onTelemetry(sim.telemetry());}
- console.log(JSON.stringify(core.telemetry()),'pos',sim.x.toFixed(2),sim.z.toFixed(2));
- send('Stop');for(let i=0;i<20;i++){now+=50;sim.step(0.05);core.tick(now);core.onTelemetry(sim.telemetry());}
- console.log('stopped actual',sim.actualSpeed.toFixed(2),'stopRecord',JSON.stringify(core.stopRecord));
+ // V0.6 巡逻演示：插件给期望 Move，宿主经核心裁决下发。
+ console.log('simulator demo: patrol 2 waypoints');
+ console.log(send('StartPatrol',{waypoints:[{x:0,z:-4},{x:4,z:0}],speed:0.4}));
+ for(let i=0;i<1200&&plugins.patrol.state.status==='running';i++){
+  now+=50;const mv=plugins.patrol.desiredMove();
+  if(mv)send('Move',mv,300);
+  sim.step(0.05);core.tick(now);core.onTelemetry(sim.telemetry());}
+ console.log('patrol',JSON.stringify(plugins.patrol.snapshot()),
+  'pos',sim.x.toFixed(2),sim.z.toFixed(2));
+ for(let i=0;i<40;i++){now+=50;sim.step(0.05);core.tick(now);core.onTelemetry(sim.telemetry());}
+ console.log('stopped actual',sim.actualSpeed.toFixed(2));
 }
 // V0.4 第三种载体：巡检 R-03，无臂无夹爪、慢速、park/scan 姿态、无工作空间。
 function surveyCarrier(){return new SimCarrier('R-03',{arm:false,gripper:false,

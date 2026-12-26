@@ -340,6 +340,7 @@ button.unsupported{opacity:.5; border-style:dashed}
   <div id="mainBtns">
     <button id="btnEnable">▶ 启动 Enable</button>
     <button id="btnStop">■ 停车 Stop</button>
+    <button id="btnPatrol">🧭 开始巡逻</button>
     <button id="btnFault" class="warnb">模拟故障</button>
     <button id="btnReset">故障复位</button>
     <button id="btnEstop" class="danger">⛔ 急停 E-STOP</button>
@@ -452,6 +453,10 @@ var Intent = {
   armTarget: function(t){ return _intent("SetArmTarget",1000,
     {target:{reach:t.reach, height:t.height, lateral:t.lateral}}); },
   gripper: function(action){ return _intent("Gripper",1000,{action:action}); },
+  patrol: function(){ return _intent("StartPatrol",1000,
+    {waypoints:[{x:0,z:4},{x:6,z:4},{x:6,z:-6},{x:0,z:-6}],
+     loop:true,speed:0.3}); },
+  stopPatrol: function(){ return _intent("StopPatrol",1000,{}); },
   forceResetTask: function(){ return _intent("ForceResetTask",1000,{confirm:true}); },
   /* R5 复位必须绑定当前锁存代际：confirm + latchGen + resetNonce，
      在发出时刻从中枢读取；旧代际/过期/未确认 Reset 绝不解新锁存。 */
@@ -1999,6 +2004,118 @@ function createTransportTaskPlugin(opts){
     }};
   return plugin;
 }
+/* V0.6 巡逻插件（页面镜像，与 plugins/patrol.js 同步）：意图源，
+   只经 ctx 读快照/请求安全停止，期望 Move 由主循环经核心裁决。 */
+function createPatrolPlugin(opts){
+  opts=opts||{};
+  var obstacles=opts.obstacles||[];
+  function wrapAngle(a){ return Math.atan2(Math.sin(a),Math.cos(a)); }
+  function validateRoute(p){
+    if(!p||typeof p!=="object"||Array.isArray(p))
+      return {ok:false,code:1011,reason:"StartPatrol params must be object"};
+    var w=p.waypoints;
+    if(!Array.isArray(w)||w.length<1||w.length>32)
+      return {ok:false,code:1011,reason:"waypoints must be array of 1..32 points"};
+    for(var i=0;i<w.length;i++){ var pt=w[i];
+      if(!pt||typeof pt!=="object"||Array.isArray(pt)||
+         typeof pt.x!=="number"||!isFinite(pt.x)||Math.abs(pt.x)>1000||
+         typeof pt.z!=="number"||!isFinite(pt.z)||Math.abs(pt.z)>1000)
+        return {ok:false,code:1011,reason:"waypoint x/z must be finite numbers"}; }
+    if(p.loop!==undefined&&typeof p.loop!=="boolean")
+      return {ok:false,code:1011,reason:"loop must be boolean"};
+    if(p.speed!==undefined&&!(typeof p.speed==="number"&&isFinite(p.speed)&&
+        p.speed>0&&p.speed<=0.6))
+      return {ok:false,code:1011,reason:"speed must be in (0,0.6]"};
+    if(p.arriveRadius!==undefined&&!(typeof p.arriveRadius==="number"&&
+        isFinite(p.arriveRadius)&&p.arriveRadius>=0.2&&p.arriveRadius<=3))
+      return {ok:false,code:1011,reason:"arriveRadius must be in [0.2,3]"};
+    return {ok:true};
+  }
+  var plugin={name:"patrol",
+    state:{status:"idle",waypoints:[],index:0,loop:false,speed:0.35,
+      arriveRadius:0.8,visited:0,laps:0,reason:null,ownerId:null,
+      carrierId:null,desired:null},
+    snapshot:function(){ var s=plugin.state;
+      return {status:s.status,index:s.index,visited:s.visited,laps:s.laps,
+        loop:s.loop,reason:s.reason,
+        waypoint:s.waypoints[s.index]?{x:s.waypoints[s.index].x,
+          z:s.waypoints[s.index].z}:null}; },
+    desiredMove:function(){ var s=plugin.state;
+      return s.status==="running"&&s.desired
+        ?{throttle:s.desired.throttle,steer:s.desired.steer}:null; },
+    _terminate:function(status,reason){ var s=plugin.state;
+      s.status=status; s.reason=reason; s.desired=null; },
+    onEvent:function(type){
+      if(plugin.state.status!=="running") return;
+      if(["estop","disconnect","carrier-switch","reset","disabled"]
+          .indexOf(type)>=0)
+        plugin._terminate("stopped",type); },
+    onTick:function(ctx){
+      var s=plugin.state; if(s.status!=="running") return;
+      var snap=ctx.snapshot(), c=snap.carrier;
+      if(!snap.connected||snap.estop||snap.fault||!snap.canOperate||!c)
+        return plugin._terminate("stopped",
+          !snap.connected?"disconnect":snap.estop?"estop":
+          snap.fault?"fault":"not-operable");
+      if(snap.leaseOwner!==s.ownerId||c.id!==s.carrierId)
+        return plugin._terminate("stopped","lease-lost");
+      if(!snap.telemetryFresh){ s.desired=null; return; }
+      var wp=s.waypoints[s.index];
+      var dx=wp.x-c.x, dz=wp.z-c.z, dist=Math.hypot(dx,dz);
+      if(dist<=s.arriveRadius){
+        s.visited++;
+        if(s.index+1<s.waypoints.length) s.index++;
+        else if(s.loop){ s.index=0; s.laps++; }
+        else return plugin._terminate("done","route-complete");
+        s.desired=null; return; }
+      var fx=Math.sin(c.heading), fz=Math.cos(c.heading);
+      for(var i=0;i<obstacles.length;i++){ var o=obstacles[i];
+        var ox=o.x-c.x, oz=o.z-c.z, od=Math.hypot(ox,oz);
+        if(od<o.r+1.7&&od>0.001&&(fx*ox+fz*oz)/od>0.35){
+          var stop=ctx.requestSafetyStop("patrol-obstacle");
+          return plugin._terminate("blocked",
+            stop.ok?"obstacle":"obstacle; safety stop refused: "+
+              (stop.reason||stop.code)); } }
+      var err=wrapAngle(Math.atan2(dx,dz)-c.heading);
+      var steer=clamp(err*1.4,-1,1);
+      var throttle=s.speed*clamp(Math.cos(err),0.15,1);
+      throttle*=clamp(dist/3,0.35,1);
+      s.desired={throttle:throttle,steer:steer}; },
+    actions:{
+      StartPatrol:{
+        validate:validateRoute,
+        execute:function(ctx,p){ var snap=ctx.snapshot(), s=plugin.state;
+          if(snap.estop||snap.fault||snap.state==="STOPPED"||snap.state==="FAULT")
+            return ctx.reject(1005,"latched, patrol refused");
+          if(!snap.canOperate)
+            return ctx.reject(1004,"patrol requires READY/ACTIVE, now "+snap.state);
+          if(!snap.telemetryFresh)
+            return ctx.reject(1012,"no fresh telemetry, patrol refused");
+          if(s.status==="running")
+            return ctx.reject(1004,"patrol already running, StopPatrol first");
+          s.waypoints=p.waypoints.map(function(pt){ return {x:pt.x,z:pt.z}; });
+          s.index=0; s.loop=!!p.loop;
+          s.speed=p.speed!==undefined?p.speed:0.35;
+          s.arriveRadius=p.arriveRadius!==undefined?p.arriveRadius:0.8;
+          s.visited=0; s.laps=0; s.reason=null; s.desired=null;
+          s.ownerId=snap.leaseOwner;
+          s.carrierId=snap.carrier?snap.carrier.id:null;
+          s.status="running";
+          return ctx.ok("patrol started: "+s.waypoints.length+" waypoints"+
+            (s.loop?" (loop)":"")); } },
+      StopPatrol:{
+        validate:function(p){ return (!p||typeof p==="object")
+          ?{ok:true}:{ok:false,code:1011,reason:"StopPatrol params must be object"}; },
+        execute:function(ctx){ var s=plugin.state;
+          if(s.status!=="running")
+            return ctx.ok("patrol not running ("+s.status+")");
+          var stop=ctx.requestSafetyStop("patrol-stop");
+          if(!stop.ok) return stop;
+          plugin._terminate("idle","stopped-by-operator");
+          return ctx.ok("patrol stopped"); } }
+    }};
+  return plugin;
+}
 function installTransportPlugins(core,world){
   world=world||new CubeWorld();
   var cubeWorld=createCubeWorldPlugin(world);
@@ -2008,13 +2125,16 @@ function installTransportPlugins(core,world){
   transport=createTransportTaskPlugin({world:world});
   var cap=core.adapter&&core.adapter.capabilities;
   var armCapable=!cap||(cap.arm&&cap.gripper!==false);
-  var results={cubeWorld:core.registerPlugin(cubeWorld)};
+  var patrol=createPatrolPlugin(
+    {obstacles:(typeof obstacles!=="undefined"?obstacles:[])});
+  var results={cubeWorld:core.registerPlugin(cubeWorld),
+    patrol:core.registerPlugin(patrol)};
   if(armCapable){
     results.manipulation=core.registerPlugin(manipulation);
     results.transport=core.registerPlugin(transport);
   }
   return {world:world,cubeWorld:cubeWorld,manipulation:manipulation,
-    transport:transport,results:results,
+    transport:transport,patrol:patrol,results:results,
     task:function(){ return transport.state; },
     cubeDistance:function(){
       return manipulation.cubeDistance(core._pluginSnapshot()); }};
@@ -2738,6 +2858,14 @@ function refreshUI(){
   if(capEl) capEl.textContent=cap.label+"｜驱动 "+cap.drive+"｜执行机构 "+cap.actuator+
     "｜姿态 "+cap.poses.join("/")+"｜限速 "+cap.maxSpeed.toFixed(1)+" m/s";
   /* 按钮不禁用：非法操作由中枢拒绝并显示原因，UI 不做安全门（防绕过靠中枢） */
+  var patrolBtn=$("btnPatrol");
+  if(patrolBtn&&plugins&&plugins.patrol){
+    var ps=plugins.patrol.state;
+    patrolBtn.textContent=ps.status==="running"
+      ?"🧭 巡逻中·点"+(ps.index+1)+" 圈"+ps.laps+"（点停）"
+      :"🧭 开始巡逻";
+    patrolBtn.classList.toggle("on",ps.status==="running");
+  }
   $("btnEnable").classList.toggle("dim",core.state!=="OFFLINE");
   $("btnStop").classList.toggle("dim",!core.canOperate());
   $("btnReset").classList.toggle("dim",!(core.state==="FAULT"||core.state==="STOPPED"));
@@ -2754,6 +2882,11 @@ function refreshUI(){
 function wireUI(){
   $("btnEnable").onclick=function(){ enableLocal(core); refreshUI(); };
   $("btnStop").onclick=function(){ core.dispatch(Intent.simple("Stop")); refreshUI(); };
+  $("btnPatrol").onclick=function(){
+    if(plugins.patrol.state.status==="running")
+      core.dispatch(Intent.stopPatrol());
+    else core.dispatch(Intent.patrol());
+    refreshUI(); };
   $("btnEstop").onclick=function(){ clearDriveInput(); core.dispatch(Intent.simple("EStop")); refreshUI(); };
   $("btnReset").onclick=function(){ core.dispatch(Intent.reset(core)); refreshUI(); };
   var faultCycle=[["ENCODER_LOSS","编码器丢失·单侧拖行"],["MOTOR_OVERHEAT","电机过热·执行失能"],["COMMS_DROP","通信中断·指令失效"]];
@@ -2830,6 +2963,12 @@ function frame(){
   /* ①② 输入产生意图（持续刷新，停手即过期） */
   core.feedTelemetry();
   var intent=readDriveIntent();
+  /* V0.6 巡逻：手动驾驶意图优先；无手动输入时下发巡逻期望 Move，
+     仍经核心裁决（租约/状态机/遥测/过期同一套）。 */
+  if(!intent&&plugins&&plugins.patrol){
+    var pm=plugins.patrol.desiredMove();
+    if(pm) intent=Intent.move(pm.throttle,pm.steer);
+  }
   if(intent){
     pulseLayer("ly-input"); pulseLayer("ly-intent");
     if(core.dispatch(intent)){ pulseLayer("ly-core"); pulseLayer("ly-adapter"); }

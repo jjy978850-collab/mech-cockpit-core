@@ -2590,6 +2590,121 @@ for(const pageMode of[false,true]){
   ' supersededOnCommit='+supersededOnCommit+' forceKept='+forceKept,
   pageMode?'page-extracted':'node');}
 
+// ===== V0.6 巡逻插件 AC01-AC12（核心零改动） =====
+function patrolRig(carrier,obstacles){
+ let now=0;const core=new ControlCore({now:()=>now});allCores.push(core);
+ const sim=carrier||new SimCarrier('R-02',{obstacles:obstacles||[]});
+ core.attach(sim);
+ const plugins=installTransportPlugins(core,undefined,
+  {obstacles:obstacles||sim.obstacles||[]});
+ const api={core,sim,plugins,patrol:plugins.patrol,get now(){return now;},
+  send:(a,p={},ttl=1000,id)=>{
+   if(a==='Enable'&&!core.lease&&!core.pendingHandover&&!core.estop&&!core.fault)
+    core.dispatchCommand(P.command('AcquireControl',
+     {ownerId:'local-manual',ttlMs:600000},now,1000));
+   if(a==='Reset'&&p.resetNonce===undefined)p={...core.resetParams(),...p};
+   return core.dispatchCommand(P.command(a,p,now,ttl,id));},
+  feed:()=>core.onTelemetry(sim.telemetry()),
+  step:()=>{now+=50;const mv=plugins.patrol.desiredMove();
+   if(mv)api.send('Move',mv,300);
+   sim.step(0.05);core.tick(now);api.feed();},
+  steps:n=>{for(let i=0;i<n;i++)api.step();},
+  runUntil:(cond,max=2000)=>{let i=0;while(!cond()&&i++<max)api.step();return i;}};
+ api.feed();return api;}
+// AC01 核心无巡逻概念（哈希零改动在交付报告以 sha256 为据）
+{const protoSrc=fs.readFileSync(path.join(__dirname,'../core/protocol.js'),'utf8');
+ check('V6-AC01','core/protocol free of patrol concepts',
+  !/patrol|waypoint/i.test(coreSrc)&&!/patrol|waypoint/i.test(protoSrc));}
+// AC02 合法启动 + 非法参数拒绝不启动
+{const r=patrolRig();r.send('Enable');
+ const bad1=r.send('StartPatrol',{waypoints:[]});
+ const bad2=r.send('StartPatrol',{waypoints:[{x:NaN,z:0}]});
+ const bad3=r.send('StartPatrol',{waypoints:[{x:0,z:0}],speed:2});
+ const idle=r.patrol.state.status==='idle';
+ const okStart=r.send('StartPatrol',{waypoints:[{x:0,z:-4}],speed:0.4});
+ check('V6-AC02','invalid patrol params rejected, valid starts',
+  !bad1.ok&&!bad2.ok&&!bad3.ok&&idle&&okStart.ok&&
+  r.patrol.state.status==='running',
+  [bad1.code,bad2.code,bad3.code,okStart.code].join(','));}
+// AC03 两路线点依次到达、末点 done 停稳
+{const r=patrolRig();r.send('Enable');
+ r.send('StartPatrol',{waypoints:[{x:0,z:-4},{x:4,z:0}],speed:0.4});
+ r.runUntil(()=>r.patrol.state.status!=='running');
+ const done=r.patrol.state.status==='done'&&r.patrol.state.visited===2&&
+  r.patrol.desiredMove()===null;
+ r.steps(40);
+ check('V6-AC03','patrol visits 2 waypoints, done and stopped',
+  done&&Math.abs(r.sim.actualSpeed)<=0.05,
+  'visited='+r.patrol.state.visited+' pos='+r.sim.x.toFixed(2)+','+r.sim.z.toFixed(2));}
+// AC04 循环 laps
+{const r=patrolRig();r.send('Enable');
+ r.send('StartPatrol',{waypoints:[{x:0,z:-6},{x:3,z:-9}],loop:true,speed:0.45});
+ r.runUntil(()=>r.patrol.state.laps>=1,3000);
+ const laps=r.patrol.state.laps,running=r.patrol.state.status==='running';
+ r.send('StopPatrol');
+ check('V6-AC04','loop patrol counts laps',laps>=1&&running,'laps='+laps);}
+// AC05 遇障停 blocked 不撞穿
+{const obs=[{x:0,z:-4,r:1.2}];const r=patrolRig(null,obs);r.send('Enable');
+ r.send('StartPatrol',{waypoints:[{x:0,z:2}],speed:0.4});
+ r.runUntil(()=>r.patrol.state.status!=='running');
+ const blocked=r.patrol.state.status==='blocked'&&r.patrol.desiredMove()===null;
+ const gap=Math.hypot(r.sim.x-0,r.sim.z+4);
+ r.steps(40);
+ check('V6-AC05','obstacle blocks patrol, stopped before contact',
+  blocked&&gap>1.8&&Math.abs(r.sim.actualSpeed)<=0.05,
+  'gap='+gap.toFixed(2)+' z='+r.sim.z.toFixed(2));}
+// AC06 StopPatrol
+{const r=patrolRig();r.send('Enable');
+ r.send('StartPatrol',{waypoints:[{x:0,z:6}],speed:0.4});r.steps(30);
+ const moving=Math.abs(r.sim.actualSpeed)>0.2;
+ const stop=r.send('StopPatrol');r.steps(40);
+ check('V6-AC06','StopPatrol stops carrier',
+  moving&&stop.ok&&r.patrol.state.status==='idle'&&
+  r.patrol.desiredMove()===null&&Math.abs(r.sim.actualSpeed)<=0.05,
+  'speed='+r.sim.actualSpeed.toFixed(2));}
+// AC07 急停终止，Reset+Enable 不自动恢复
+{const r=patrolRig();r.send('Enable');
+ r.send('StartPatrol',{waypoints:[{x:0,z:6}],speed:0.4});r.steps(20);
+ r.send('EStop');r.steps(40);
+ const stopped=r.patrol.state.status==='stopped'&&r.patrol.desiredMove()===null;
+ r.send('Reset');r.send('Enable');r.feed();r.steps(20);
+ check('V6-AC07','estop terminates patrol, no auto-resume after reset',
+  stopped&&r.patrol.state.status==='stopped'&&r.core.cmd.throttle===0,
+  'status='+r.patrol.state.status);}
+// AC08 失权终止（释放租约）
+{const r=patrolRig();r.send('Enable');
+ r.send('StartPatrol',{waypoints:[{x:0,z:6}],speed:0.4});r.steps(20);
+ const lease=r.core.lease;
+ const rel=r.core.dispatchCommand(P.command('ReleaseControl',
+  {ownerId:lease.ownerId,leaseId:lease.leaseId,generation:lease.generation},
+  r.now,1000));
+ r.steps(5);
+ check('V6-AC08','lease release terminates patrol',
+  rel.ok&&r.patrol.state.status==='stopped'&&r.patrol.desiredMove()===null,
+  'status='+r.patrol.state.status+' reason='+r.patrol.state.reason);}
+// AC09 断连终止，重连不恢复
+{const r=patrolRig();r.send('Enable');
+ r.send('StartPatrol',{waypoints:[{x:0,z:6}],speed:0.4});r.steps(20);
+ r.core.onDisconnect();r.steps(5);
+ const stopped=r.patrol.state.status==='stopped';
+ r.core.onReconnect();r.feed();r.steps(10);
+ check('V6-AC09','disconnect terminates patrol, reconnect no resume',
+  stopped&&r.patrol.state.status==='stopped'&&r.patrol.desiredMove()===null,
+  'status='+r.patrol.state.status);}
+// AC10 无臂载体可巡逻
+{const r=patrolRig(surveyCarrier(),[]);r.send('Enable');
+ const start=r.send('StartPatrol',{waypoints:[{x:8,z:-4}],speed:0.4});
+ r.runUntil(()=>r.patrol.state.status!=='running',3000);
+ check('V6-AC10','no-arm carrier patrols',
+  start.ok&&r.patrol.state.status==='done'&&r.patrol.state.visited===1,
+  'status='+r.patrol.state.status+' z='+r.sim.z.toFixed(2));}
+// AC11 页面内联镜像存在（按钮/插件/意图优先接线）
+{const html=fs.readFileSync(path.join(__dirname,'../index.html'),'utf8');
+ check('V6-AC11','page inline patrol plugin + button + manual priority',
+  html.includes('createPatrolPlugin')&&html.includes('btnPatrol')&&
+  html.includes('StartPatrol')&&html.includes('patrol.desiredMove'),
+  '','page-extracted');}
+
 // ===== M10 metrics integrity =====
 const invariantViolations=allCores.concat(pageCores).reduce((a,c)=>a+c.violations,0);
 const avg=a=>a.length?a.reduce((x,y)=>x+y,0)/a.length:0;
