@@ -11,14 +11,22 @@
 //   sample received late never refreshes the motion permit.
 // - Arm and gripper goals have INDEPENDENT deadlines; one never overwrites
 //   the other.
-// - Stop records form a bounded history (never overwritten); each splits
-//   request / target-zero / chassis-actual / actuator-actual / all-actual,
-//   and separately records post-request TELEMETRY feedback confirmation.
+// - Stop records form a bounded MUTABLE diagnostic history (max 64, oldest
+//   evicted, records updated in place as a stop progresses / is superseded);
+//   it is NOT an immutable or audit ledger. Each splits request /
+//   target-zero / chassis-actual / actuator-actual / all-actual, and
+//   separately records post-request TELEMETRY feedback confirmation, which
+//   requires echoing the per-request stop nonce (causal barrier: a sample
+//   generated before the request cannot contain it, whatever its seq/at).
 //   Simulated instant freeze (target:=actual in the same tick) is labelled
 //   as such and is not claimed as real feedback.
 // - Future-dated telemetry never extends the permit (anchor=min(sample,
 //   receive)); clock rollback fails closed. Dedup cache full rejects new
 //   non-EStop commands instead of evicting ids inside their retention.
+// - EStop is an independent safety channel: never blocked by ordinary
+//   dedup (same id as a Move, full cache, expiry, disconnect). Its own
+//   replay log rejects re-presentation of the same EStop id inside the retention period
+//   retention period (incl. after Reset); a new EStop id always latches.
 const {ERR,command,fault,event,validateCommand,validateTelemetry}=require('./protocol');
 const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 const TELEMETRY_FRESH_MS=500, MOVE_TIMEOUT_MS=300, STOPPED_EPS=0.05;
@@ -30,6 +38,9 @@ class ControlCore{
   this.state='OFFLINE';this.adapter=null;this.fault=null;this.estop=false;this.cmd={throttle:0,steer:0};
   this.lastMoveAt=0;this.lastRejection=null;this.world=null;
   this.seen=new Map(); // id -> retainUntil (M06 lifecycle: TTL + capacity)
+  this.estopSeen=new Map(); // R4 safety-channel replay log: EStop id -> retainUntil
+  this.estopSeenCapacity=opts.estopSeenCapacity??SEEN_CAPACITY;
+  this._stopCounter=0;
   this.seenCapacity=opts.seenCapacity??SEEN_CAPACITY;
   this.seenRetentionMs=opts.seenRetentionMs??SEEN_RETENTION_MS;
   this.connected=true;this.violations=0;this.sessionCounter=0;this.sessionId=null;
@@ -81,19 +92,24 @@ class ControlCore{
   if(typeof a.freezeActuators==='function')a.freezeActuators();
   else{this.freezeArm();this.freezeGripper();}
   this.armDeadline=0;this.gripperDeadline=0;}
- // M07/R3: stop history is append-only (bounded); a new stop supersedes an
- // incomplete earlier record instead of overwriting it. Actuator criterion:
- // pending = arm/gripper target-actual >0.02. Freeze in simulation sets
- // target:=actual instantly -> basis 'simulated-instant-freeze'. Real
- // confirmation requires a post-request telemetry sample (seq greater than
- // at request) reporting chassis speed <=eps and arm/gripper actual within
- // eps of target; that is recorded separately as feedback confirmation.
+ // M07/R3/R4: stop history is a bounded mutable diagnostic history (max
+ // 64, oldest evicted, records updated in place); NOT an immutable ledger.
+ // A new stop supersedes an incomplete earlier record (marked in place).
+ // Actuator criterion: pending = arm/gripper target-actual >0.02. Freeze
+ // in simulation sets target:=actual instantly -> basis
+ // 'simulated-instant-freeze'. Real confirmation requires a telemetry
+ // sample echoing this request's unpredictable stop nonce (causal
+ // barrier) reporting chassis speed <=eps and arm/gripper actual within
+ // eps of target; seq/at alone never confirm. Recorded separately.
  _beginStop(reason){const a=this.adapter;const now=this.now();
   const speed=a?Math.abs(this._adapterSpeed()):0;
   const chassisStopped=speed<=STOPPED_EPS, actPending=this.armPending();
   for(const r of this.stopHistory)
    if(r.actualStoppedAt===null&&r.supersededAt===null){r.supersededAt=now;r.supersededBy=reason;}
-  const rec={reason,requestedAt:now,targetZeroAt:null,
+  const nonce='stop-'+(++this._stopCounter)+'-'+
+   (globalThis.crypto&&crypto.randomUUID?crypto.randomUUID()
+    :Math.random().toString(36).slice(2)+Date.now().toString(36));
+  const rec={reason,requestedAt:now,targetZeroAt:null,stopNonce:nonce,
    initialSpeed:speed,initialArmPending:this.armOnlyPending(),
    initialGripperPending:this.gripperPending(),
    chassisActualStoppedAt:chassisStopped?now:null,
@@ -109,6 +125,7 @@ class ControlCore{
   this.stopHistory.push(rec);
   while(this.stopHistory.length>STOP_HISTORY_MAX)this.stopHistory.shift();
   this.stopRecord=rec;
+  if(a)a.stopAckNonce=nonce; // adapter echoes only in samples made after this
   this._checkActualStop(now);}
  _zero(reason){const wasMoving=!!(this.cmd.throttle||this.cmd.steer)
    ||(this.adapter&&Math.abs(this.adapter.telemetry().actualSpeed)>STOPPED_EPS)
@@ -129,15 +146,17 @@ class ControlCore{
     r.actuatorsActualStoppedAt=now;r.actuatorsActualStopMs=now-r.requestedAt;
     // No post-request telemetry yet: this is the simulator freeze, not
     // measured feedback. Label it honestly.
-    r.actuatorStopBasis=(sample&&sample.seq>r.telemetrySeqAtRequest&&sample.at>=r.requestedAt)
+    r.actuatorStopBasis=(sample&&sample.stopAck===r.stopNonce)
      ?'telemetry-feedback':'simulated-instant-freeze';}
    if(r.actualStoppedAt===null&&r.chassisActualStoppedAt!==null&&r.actuatorsActualStoppedAt!==null){
     r.actualStoppedAt=Math.max(r.chassisActualStoppedAt,r.actuatorsActualStoppedAt);
     r.actualStopMs=r.actualStoppedAt-r.requestedAt;}
-   // Feedback confirmation: only a telemetry sample received after the
-   // request, reporting stopped chassis + actuators at target.
+   // Feedback confirmation (R4 causal barrier): only a sample echoing
+   // this request's stop nonce, reporting stopped chassis + actuators at
+   // target. A pre-request sample forged with future `at`/high seq cannot
+   // contain the nonce and never confirms.
    if(sample&&r.feedbackConfirmedAt===null&&r.supersededAt===null&&
-      sample.seq>r.telemetrySeqAtRequest&&sample.at>=r.requestedAt&&
+      sample.stopAck===r.stopNonce&&
       Math.abs(sample.actualSpeed)<=STOPPED_EPS){
     const armOk=!r.initialArmPending||
      (sample.armActual&&a&&a.armTarget&&['reach','height','lateral']
@@ -158,27 +177,44 @@ class ControlCore{
  // R3 dedup capacity: duplicate check BEFORE any capacity handling; ids
  // inside retention are NEVER evicted to make room. Cache full (after
  // pruning expired ids) rejects new commands with DEDUP_FULL and does not
- // consume the id; EStop is the sole exception (accepted, not stored, so
- // replay protection for it rests on the latch state machine).
+ // consume the id.
+ // R4 EStop safety channel: EStop bypasses ordinary dedup entirely (same
+ // id as a prior Move, full cache, expiry, disconnect never block it).
+ // Replay policy: presented EStop ids are kept in a dedicated safety log
+ // for the retention period; re-presenting the same EStop id inside the retention period
+ // period (incl. after Reset, incl. expired envelope) is rejected as
+ // DUPLICATE and does not re-latch. A new EStop id always latches. The
+ // safety log is bounded; when full the oldest EStop id is evicted (an
+ // EStop is never refused for capacity), so replaying an evicted/expired
+ // EStop id re-latches -- fail-safe direction, documented in issues.md.
  _pruneSeen(now){for(const[id,until]of this.seen)if(until<now)this.seen.delete(id);
+  for(const[id,until]of this.estopSeen)if(until<now)this.estopSeen.delete(id);
   for(const[id,e]of this.executedIds)if(e.retainUntil<now)this.executedIds.delete(id);}
  dispatchCommand(cmd){
   const now=this.now();
   const v=validateCommand(cmd,now);
   if(!v.ok)return this.reject(isObjCmd(cmd)?cmd:{},v.code,v.reason);
-  if(now>cmd.expiry&&cmd.action!=='EStop')return this.reject(cmd,ERR.EXPIRED,'expired command');
   this._pruneSeen(now);
-  if(this.seen.has(cmd.id))return this.reject(cmd,ERR.DUPLICATE,'duplicate command id');
   const retainUntil=Math.max(cmd.expiry,now)+this.seenRetentionMs;
-  if(this.seen.size>=this.seenCapacity){
-   if(cmd.action!=='EStop')
+  if(cmd.action==='EStop'||cmd.action==='Reset'){
+   const skey=cmd.action+':'+cmd.id;
+   if(this.estopSeen.has(skey))
+    return this.reject(cmd,ERR.DUPLICATE,'safety replay: id already presented in retention period');
+   while(this.estopSeen.size>=this.estopSeenCapacity)
+    this.estopSeen.delete(this.estopSeen.keys().next().value);
+   this.estopSeen.set(skey,retainUntil);
+  }else{
+   if(now>cmd.expiry)return this.reject(cmd,ERR.EXPIRED,'expired command');
+   if(this.seen.has(cmd.id))return this.reject(cmd,ERR.DUPLICATE,'duplicate command id');
+   if(this.seen.size>=this.seenCapacity)
     return this.reject(cmd,ERR.DEDUP_FULL,
      'dedup cache full ('+this.seenCapacity+'), new command rejected; protected ids not evicted');
-  }else this.seen.set(cmd.id,retainUntil);
+   this.seen.set(cmd.id,retainUntil);
+  }
   if(!this.connected&&!['EStop','Reset'].includes(cmd.action))return this.reject(cmd,ERR.DISCONNECTED,'disconnected');
   const res=this._dispatch(cmd.action,cmd.params,cmd);
-  if(res.ok){const e=this.executedIds.get(cmd.id);
-   if(e)e.count++;else this.executedIds.set(cmd.id,{count:1,action:cmd.action,retainUntil});}
+  if(res.ok){const key=cmd.action+':'+cmd.id;const e=this.executedIds.get(key);
+   if(e)e.count++;else this.executedIds.set(key,{count:1,action:cmd.action,retainUntil});}
   return res;
  }
  // Legacy intent entry (Web page compatibility)

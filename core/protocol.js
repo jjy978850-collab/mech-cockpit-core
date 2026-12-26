@@ -82,6 +82,9 @@ function validateTelemetry(t,ctx={}){
  if(!fin(t.actualSpeed,-50,50))return bad('actualSpeed must be finite in [-50,50]');
  if(t.targetSpeed!==undefined&&!fin(t.targetSpeed,-50,50))return bad('targetSpeed finite');
  if(t.gripper!==undefined&&!fin(t.gripper,0,1))return bad('gripper in [0,1]');
+ if(t.stopAck!==undefined&&t.stopAck!==null&&
+    (typeof t.stopAck!=='string'||!t.stopAck||t.stopAck.length>128))
+  return bad('stopAck must be non-empty string <=128 or null');
  if(t.armActual!==undefined){if(!isObj(t.armActual))return bad('armActual object');
   for(const k of['reach','height','lateral'])if(!fin(t.armActual[k],-10,10))return bad('armActual.'+k+' finite');}
  if(!fin(t.at,-1e15,1e15))return bad('at timestamp required finite');

@@ -51,7 +51,8 @@ class SimCarrier{
  telemetry(){return telemetry(++this.seq,'sim',{x:this.x,z:this.z,heading:this.heading},this.holding,
   {carrierId:this.id,sessionId:this.sessionId,at:this.nowFn?this.nowFn():0,
    actualSpeed:this.actualSpeed,targetSpeed:this.cmd.throttle*this.capabilities.maxSpeed,
-   contact:this.contact,gripper:this.gripper,armActual:{...this.armActual}});}
+   contact:this.contact,gripper:this.gripper,armActual:{...this.armActual},
+   stopAck:this.stopAckNonce??null});}
 }
 if(require.main===module){
  const {ControlCore,World}=require('../core/control-core');

@@ -33,6 +33,7 @@ class WebPageCarrier{
  get gripper(){return this.inner.gripper;} get gripperTarget(){return this.inner.gripperTarget;}
  set gripperTarget(v){this.inner.gripperTarget=v;}
  get cmd(){return this.inner.cmd;} set cmd(v){this.inner.cmd=v;}
+ get stopAckNonce(){return this.inner.stopAckNonce;} set stopAckNonce(v){this.inner.stopAckNonce=v;}
  apply(cmd){this.inner.apply(cmd);}
  setArmPose(p){this.inner.setArmPose(p);}
  setFault(c){this.inner.setFault(c);} clearFault(){this.inner.clearFault();}
@@ -45,6 +46,7 @@ class WebPageCarrier{
    pos:{x:t.x,z:t.z,heading:this.inner.heading},holding:this.inner.holding,
    carrierId:this.id,sessionId:this.sessionId,at:this.nowFn?this.nowFn():this.clock.now,
    actualSpeed:t.actualSpeed,targetSpeed:t.targetSpeed,contact:t.contact,
-   gripper:this.inner.gripper,armActual:{...this.inner.armActual}};}
+   gripper:this.inner.gripper,armActual:{...this.inner.armActual},
+   stopAck:this.inner.stopAckNonce??null};}
 }
 module.exports={loadPageAdapters,WebPageCarrier};

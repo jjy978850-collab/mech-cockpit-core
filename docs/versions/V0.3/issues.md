@@ -13,6 +13,9 @@ Remaining / pending:
   action+params vs page type+fields), stop decel model. Safety gates,
   dedup, telemetry permit, stop records, invariants and task judgement
   are tested consistent (R3-CONSIST).
-- EStop accepted while dedup cache full is not stored; replay protection
-  for that id rests on the latch state machine (documented in code).
-- Independent re-review of round3 fixed source pending.
+- EStop/Reset safety channel (R4): bypass ordinary dedup; replay log
+  (action:id, retention period, bounded) rejects re-presentation incl.
+  after Reset. Evicted/expired EStop id replay re-latches (fail-safe).
+- Stop history is a bounded mutable diagnostic history (64, oldest
+  evicted, in-place updates), not an immutable/audit ledger.
+- Independent re-review of round4 fixed source pending.

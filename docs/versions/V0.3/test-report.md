@@ -88,8 +88,9 @@ Invariant violations (monitor only, registered Node+page cores): 0.
   invariant monitor, full telemetry field validation. Same-input-sequence
   test: 17-step sequence outcomes/state identical Node vs page;
   invalid-telemetry mutations (10) identical accept/reject, seq intact.
-- R3 stop records: append-only bounded history (64), incomplete record
-  superseded (marked, preserved) not overwritten. Actuator criterion:
+- R3 stop records: bounded mutable diagnostic history (64, oldest
+  evicted, records updated in place; not an immutable ledger),
+  incomplete record superseded (marked, preserved) not overwritten. Actuator criterion:
   target-actual <=0.02; simulated instant freeze labelled
   'simulated-instant-freeze', distinct from telemetry feedback
   confirmation (post-request sample, seq greater, sampled at/after
@@ -108,3 +109,45 @@ expectation: retainUntil is inclusive, test corrected to assert it);
 invariant first run 3 false positives (holding with gripperTarget<0.5
 after freeze is legitimate; that sub-check removed, documented in code);
 stop-feedback test seq design bug (manual high seq blocked later feed).
+
+## Round4 re-review fixes
+Pass: 179 / Fail: 0 (original 170 retained; +9 R4 checks).
+By environment: node 164 pass, page-extracted 15 pass (index.html inline
+core extracted via tests/web-adapter.js; NOT a real-browser run).
+Invariant violations (monitor only, registered Node+page cores): 0.
+- R4 EStop safety channel (Node + page): EStop/Reset bypass ordinary
+  dedup entirely -- same id as a prior Move, full dedup cache, expiry
+  and disconnect never block them (full cache cannot DoS latch recovery
+  either). Regression: Move+EStop same id and full-cache+same-id latch
+  on both cores.
+- R4 EStop replay policy: presented safety ids (action:id) kept in a
+  dedicated bounded safety log for the retention period (60s default);
+  re-presentation inside the period -- incl. after Reset, incl. expired
+  envelope -- rejected DUPLICATE, does not re-latch/re-clear. New safety
+  id always acts. Safety log full evicts oldest safety id (safety
+  commands never refused for capacity); replaying an evicted/expired
+  EStop id re-latches (fail-safe direction). Regression both cores:
+  full cache -> EStop -> Reset -> replay rejected -> new EStop latches.
+- R4 stop-feedback causal barrier: each stop request mints an
+  unpredictable stop nonce; adapter echoes it as telemetry stopAck only
+  in samples generated after the request. Feedback confirmation requires
+  stopAck === record nonce (seq/at alone never confirm). Regression:
+  pre-request sample forged with future at (+1000ms) + high seq +
+  stopped values, and wrong-nonce sample, do not confirm; adapter
+  nonce echo does (Node + page).
+- R4 strict telemetry validation parity: page onTelemetry aligned to
+  protocol.js (Number.isFinite strict types, no isFinite coercion:
+  string/bool/null at rejected; pos/armActual non-array objects;
+  gripper/stopAck strict; same ranges/boundaries). Differential test:
+  30 same inputs Node vs page, identical accept/reject.
+- R4 stop-history semantics wording: bounded mutable diagnostic
+  history (max 64, oldest evicted, records updated in place as a stop
+  progresses/is superseded); explicitly NOT an immutable/audit ledger
+  (code comments + docs corrected, no append-only claim).
+Anomalies retained: first R4 run 3 fails -- AC01 regex tripped on the
+word "window" in a rejection string (renamed); R4-REPLAY x2 exposed a
+real gap: Reset was blocked by the full dedup cache (latch recovery
+DoS), fixed by putting Reset on the safety channel; R3-DEDUP boundary
+expectation updated accordingly (Reset at retention boundary now
+succeeds via safety channel, its replay is DUPLICATE). One R3-STOP
+check updated: no-nonce post-request sample no longer confirms.

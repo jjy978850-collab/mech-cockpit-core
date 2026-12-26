@@ -505,6 +505,7 @@ function ControlCore(onEvent){
   this.lastTelemetry=null; this.lastTelemetrySampleAgeMs=null;
   this.connected=true;
   this.seen=new Map(); this.seenCapacity=4096; this.seenRetentionMs=60000;
+  this.estopSeen=new Map(); this.estopSeenCapacity=4096; this._stopCounter=0;
   this.executedIds=new Map();
   this.armDeadline=0; this.gripperDeadline=0;
   this.stopRecord=null; this.stopHistory=[];
@@ -539,21 +540,23 @@ ControlCore.prototype.onTelemetry=function(t){
   if(t.kind!=="Telemetry"||t.version!==3) return false;
   if(t.carrierId!==this.adapter.id||t.sessionId!==this.sessionId) return false;
   if(!Number.isInteger(t.seq)||t.seq<0||t.seq<=this.lastSeq) return false;
-  function fin(v,a,b){ return typeof v==="number"&&isFinite(v)&&v>=a&&v<=b; }
+  function fin(v,a,b){ return typeof v==="number"&&Number.isFinite(v)&&v>=a&&v<=b; }
+  function isObj(v){ return v!==null&&typeof v==="object"&&!Array.isArray(v); }
   if(typeof t.state!=="string"||!t.state) return false;
-  if(!t.pos||typeof t.pos!=="object"||!fin(t.pos.x,-1000,1000)||!fin(t.pos.z,-1000,1000)) return false;
+  if(!isObj(t.pos)||!fin(t.pos.x,-1000,1000)||!fin(t.pos.z,-1000,1000)) return false;
   if(t.pos.heading!==undefined&&!fin(t.pos.heading,-1e4,1e4)) return false;
   if(typeof t.holding!=="boolean") return false;
   if(!fin(t.actualSpeed,-50,50)) return false;
   if(t.targetSpeed!==undefined&&!fin(t.targetSpeed,-50,50)) return false;
-  var gripVal=(t.gripper!==undefined?t.gripper:t.grip);
-  if(gripVal!==undefined&&!fin(gripVal,0,1)) return false;
+  if(t.gripper!==undefined&&!fin(t.gripper,0,1)) return false;
+  if(t.stopAck!==undefined&&t.stopAck!==null&&
+     (typeof t.stopAck!=="string"||!t.stopAck||t.stopAck.length>128)) return false;
   if(t.armActual!==undefined){
-    if(!t.armActual||typeof t.armActual!=="object") return false;
+    if(!isObj(t.armActual)) return false;
     if(!fin(t.armActual.reach,-10,10)||!fin(t.armActual.height,-10,10)||
        !fin(t.armActual.lateral,-10,10)) return false;
   }
-  if(!isFinite(t.at)) return false;
+  if(!fin(t.at,-1e15,1e15)) return false;
   var now=performance.now();
   if(t.at>now+1000||now-t.at>500) return false;
   this.lastSeq=t.seq;
@@ -632,10 +635,11 @@ ControlCore.prototype._zeroCmd = function(){
   this.cmd = {throttle:0, steer:0};
   if(this.adapter) this.adapter.apply(this.cmd);
 };
-/* 停止记录（与 canonical core 同步）：历史 append-only 不覆盖，新停止
-   supersede 未完成旧记录。模拟瞬时冻结（target:=actual）如实标注，
-   真实确认须请求后遥测样本（seq 更大）报告底盘+执行器停稳，单独记
-   feedbackConfirmedAt/feedbackStopMs。 */
+/* 停止记录（与 canonical core 同步）：有界可变诊断历史（上限 64，
+   最旧淘汰，记录随停止进展原地更新/supersede 标记），不是不可变账本。
+   模拟瞬时冻结（target:=actual）如实标注；真实确认须样本回显本次
+   请求的 stop nonce（因果屏障，请求前样本无法伪造）且底盘+执行器
+   停稳，单独记 feedbackConfirmedAt/feedbackStopMs。 */
 ControlCore.prototype._adapterSpeed=function(){
   var a=this.adapter; if(!a) return 0;
   if(typeof a.speed==="number") return a.speed;
@@ -650,7 +654,10 @@ ControlCore.prototype._beginStop=function(reason){
       r.supersededAt=now; r.supersededBy=reason;
     }
   });
-  var rec={reason:reason,requestedAt:now,targetZeroAt:null,
+  var nonce="stop-"+(++this._stopCounter)+"-"+
+    ((globalThis.crypto&&crypto.randomUUID)?crypto.randomUUID()
+     :Math.random().toString(36).slice(2)+Date.now().toString(36));
+  var rec={reason:reason,requestedAt:now,targetZeroAt:null,stopNonce:nonce,
     initialSpeed:speed,initialArmPending:this._armOnlyPending(),
     initialGripperPending:this._gripperPending(),
     chassisActualStoppedAt:chassisStopped?now:null,
@@ -666,6 +673,7 @@ ControlCore.prototype._beginStop=function(reason){
   this.stopHistory.push(rec);
   while(this.stopHistory.length>64) this.stopHistory.shift();
   this.stopRecord=rec;
+  if(this.adapter) this.adapter.stopAckNonce=nonce;
   this._checkActualStop(null);
 };
 ControlCore.prototype._checkActualStop=function(sample){
@@ -678,7 +686,7 @@ ControlCore.prototype._checkActualStop=function(sample){
     }
     if(r.actuatorsActualStoppedAt===null&&!self._armPending()){
       r.actuatorsActualStoppedAt=now; r.actuatorsActualStopMs=now-r.requestedAt;
-      r.actuatorStopBasis=(sample&&sample.seq>r.telemetrySeqAtRequest&&sample.at>=r.requestedAt)
+      r.actuatorStopBasis=(sample&&sample.stopAck===r.stopNonce)
         ?"telemetry-feedback":"simulated-instant-freeze";
     }
     if(r.actualStoppedAt===null&&r.chassisActualStoppedAt!==null&&
@@ -687,7 +695,7 @@ ControlCore.prototype._checkActualStop=function(sample){
       r.actualStopMs=r.actualStoppedAt-r.requestedAt;
     }
     if(sample&&r.feedbackConfirmedAt===null&&r.supersededAt===null&&
-       sample.seq>r.telemetrySeqAtRequest&&sample.at>=r.requestedAt&&
+       sample.stopAck===r.stopNonce&&
        Math.abs(sample.actualSpeed)<=0.05){
       var armOk=!r.initialArmPending||(sample.armActual&&a&&a.armTarget&&
         Math.abs(sample.armActual.reach-a.armTarget.reach)<=0.02&&
@@ -799,17 +807,18 @@ ControlCore.prototype._validateIntent=function(intent){
   if(intent.version!==3) return "不支持的协议版本 "+intent.version;
   if(typeof intent.id!=="string"||!intent.id||intent.id.length>128) return "指令 id 非法";
   if(!KNOWN[intent.type]) return "未知指令类型 "+intent.type;
-  if(!isFinite(intent.issuedAt)||!isFinite(intent.expiry)) return "issuedAt/expiry 必须有限数";
+  if(typeof intent.issuedAt!=="number"||!Number.isFinite(intent.issuedAt)||
+     typeof intent.expiry!=="number"||!Number.isFinite(intent.expiry)) return "issuedAt/expiry 必须有限数";
   if(intent.expiry<=intent.issuedAt||intent.expiry-intent.issuedAt>60000) return "expiry/TTL 非法";
   var now=performance.now();
   if(intent.issuedAt>now+1000) return "issuedAt 超前时钟";
-  function fin(v,a,b){ return typeof v==="number"&&isFinite(v)&&v>=a&&v<=b; }
+  function fin(v,a,b){ return typeof v==="number"&&Number.isFinite(v)&&v>=a&&v<=b; }
   if(intent.type==="Move"&&(!fin(intent.throttle,-2,2)||!fin(intent.steer,-2,2))) return "Move 参数非法";
   if(intent.type==="SetArmTarget"){
     var t=intent.target||{};
     if(!fin(t.reach,-10,10)||!fin(t.height,-10,10)||!fin(t.lateral,-10,10)) return "末端目标参数非法";
   }
-  if(intent.type==="SetArmPose"&&(typeof intent.pose!=="string"||!intent.pose)) return "pose 非法";
+  if(intent.type==="SetArmPose"&&(typeof intent.pose!=="string"||!intent.pose||intent.pose.length>32)) return "pose 非法";
   if(intent.type==="Gripper"&&intent.action!=="close"&&intent.action!=="open") return "夹爪动作非法";
   if(intent.type==="ResetTask"&&intent.force!==undefined&&typeof intent.force!=="boolean") return "force 必须为 boolean";
   if(intent.type==="ForceResetTask"&&intent.confirm!==true) return "ForceResetTask 需要 confirm:true";
@@ -820,26 +829,41 @@ ControlCore.prototype.dispatch = function(intent){
   var verr=this._validateIntent(intent);
   if(verr) return this.reject(intent&&intent.type?intent:{type:"?"},"协议校验拒绝："+verr);
   var nowMs=performance.now();
-  /* 过期先于去重写入：过期指令不消费 id，可同 id 重发 */
-  if(nowMs>intent.expiry&&intent.type!=="EStop")
-    return this.reject(intent,"指令已过期（"+Math.round(nowMs-intent.issuedAt)+"ms），拒绝执行");
   for(var e of this.seen) if(e[1]<nowMs) this.seen.delete(e[0]);
+  for(var e2 of this.estopSeen) if(e2[1]<nowMs) this.estopSeen.delete(e2[0]);
   for(var x of this.executedIds) if(x[1].retainUntil<nowMs) this.executedIds.delete(x[0]);
-  /* 去重容量：先查重，保护期内 id 永不淘汰；缓存满拒绝新指令
-     （EStop 除外：接受但不存，靠锁存状态机防重放），不消费 id。 */
-  if(this.seen.has(intent.id)) return this.reject(intent,"重复指令 id，拒绝重复执行");
   var retainUntil=Math.max(intent.expiry,nowMs)+this.seenRetentionMs;
-  if(this.seen.size>=this.seenCapacity){
-    if(intent.type!=="EStop")
+  /* R4 安全通道：EStop/Reset 不受普通去重拦截（与 Move 同 id、缓存
+     满、过期、断连均不阻断；满缓存也不能堵死锁存恢复）。重放策略：
+     安全 id（action:id）记入专用安全日志，保留窗内重放（含复位后
+     急停、过期信封）拒绝且不重新锁存/清除；新 id 永远生效。安全
+     日志有界，满时淘汰最旧安全 id（安全指令永不因容量被拒），
+     被淘汰/过期急停 id 重放会重新锁存（失效安全方向）。 */
+  if(intent.type==="EStop"||intent.type==="Reset"){
+    var skey=intent.type+":"+intent.id;
+    if(this.estopSeen.has(skey))
+      return this.reject(intent,"安全指令重放拒绝：该 id 已在保留窗内呈现过");
+    while(this.estopSeen.size>=this.estopSeenCapacity)
+      this.estopSeen.delete(this.estopSeen.keys().next().value);
+    this.estopSeen.set(skey,retainUntil);
+  }else{
+    /* 过期先于去重写入：过期指令不消费 id，可同 id 重发 */
+    if(nowMs>intent.expiry)
+      return this.reject(intent,"指令已过期（"+Math.round(nowMs-intent.issuedAt)+"ms），拒绝执行");
+    /* 去重容量：先查重，保护期内 id 永不淘汰；缓存满拒绝新指令，不消费 id。 */
+    if(this.seen.has(intent.id)) return this.reject(intent,"重复指令 id，拒绝重复执行");
+    if(this.seen.size>=this.seenCapacity)
       return this.reject(intent,"去重缓存已满（"+this.seenCapacity+"），新指令拒绝，保护期内 id 不淘汰");
-  }else this.seen.set(intent.id,retainUntil);
+    this.seen.set(intent.id,retainUntil);
+  }
   if(!this.connected&&intent.type!=="EStop"&&intent.type!=="Reset")
     return this.reject(intent,"已断连，指令拒绝");
   var res=this._dispatchSwitch(intent);
   if(res){
-    var ex=this.executedIds.get(intent.id);
+    var key=intent.type+":"+intent.id;
+    var ex=this.executedIds.get(key);
     if(ex) ex.count++;
-    else this.executedIds.set(intent.id,{count:1,action:intent.type,retainUntil:retainUntil});
+    else this.executedIds.set(key,{count:1,action:intent.type,retainUntil:retainUntil});
   }
   return res;
 };
@@ -904,7 +928,9 @@ ControlCore.prototype._dispatchSwitch = function(intent){
       if(!this.adapter.capabilities.arm)
         return this.reject(intent,this.adapter.id+" 无机械臂（"+this.adapter.capabilities.actuator+"），末端目标指令拒绝——切到 R-02 执行搬运任务");
       var t=intent.target||{}, ws=this.adapter.capabilities.workspace;
-      if(!isFinite(t.reach)||!isFinite(t.height)||!isFinite(t.lateral))
+      if(typeof t.reach!=="number"||!Number.isFinite(t.reach)||
+         typeof t.height!=="number"||!Number.isFinite(t.height)||
+         typeof t.lateral!=="number"||!Number.isFinite(t.lateral))
         return this.reject(intent,"末端目标非有限数，拒绝");
       if(t.reach<ws.reach[0]||t.reach>ws.reach[1]||t.height<ws.height[0]||t.height>ws.height[1]||
          t.lateral<ws.lateral[0]||t.lateral>ws.lateral[1])
@@ -1275,6 +1301,7 @@ BaseAdapter.prototype.telemetry=function(){
           targetSpeed:this.targetSpeed(), actualSpeed:this.speed, speed:this.speed,
           headingDeg:deg, battery:this.battery, x:this.x, z:this.z,
           fault:this.fault, contact:this.contact, pose:this.pose,
+          stopAck:this.stopAckNonce||null,
           capabilities:this.capabilities};
 };
 /* 巡行者 R-01：四轮，快，传感器桅杆（无机械臂） */

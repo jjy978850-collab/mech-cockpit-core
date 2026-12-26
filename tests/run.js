@@ -541,10 +541,10 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
  now=61000;const atBoundary=send('Reset','c'); // retainUntil inclusive: still protected
  now=61001;core.onTelemetry(sim.telemetry());
  const reuseC=send('Reset','c');
- check('R3-DEDUP','full cache: duplicate still rejected, new DEDUP_FULL not consumed, EStop exempt, id reusable after retention',
+ check('R3-DEDUP','full cache: duplicate rejected, new DEDUP_FULL not consumed, EStop/Reset safety exempt (R4), safety replay rejected',
   !dup.ok&&dup.code===P.ERR.DUPLICATE&&!full.ok&&full.code===P.ERR.DEDUP_FULL&&!cConsumed&&
-  allFull&&!dupAfter.ok&&dupAfter.code===P.ERR.DUPLICATE&&estop.ok&&atBoundary.code===P.ERR.DEDUP_FULL&&
-  reuseC.ok&&core.state==='OFFLINE',
+  allFull&&!dupAfter.ok&&dupAfter.code===P.ERR.DUPLICATE&&estop.ok&&atBoundary.ok&&
+  !reuseC.ok&&reuseC.code===P.ERR.DUPLICATE&&core.state==='OFFLINE',
   'seen='+core.seen.size);}
 {const clock={now:0};const page=loadPageAdapters(clock);
  const c=new page.ControlCore(()=>{}),b=new page.SixWheelArmAdapter();
@@ -745,8 +745,157 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
  const fbAfterPre=rec.feedbackConfirmedAt;
  r.core.onTelemetry(tele(r,9999,{at:r.now,
   armActual:{...r.sim.armTarget},gripper:r.sim.gripperTarget}));
- check('R3-STOP','pre-request sample does not confirm stop feedback, post-request does',
-  preSample&&fbAfterPre===null&&rec.feedbackConfirmedAt!==null);}
+ const fbNoNonce=rec.feedbackConfirmedAt;
+ r.core.onTelemetry(tele(r,10000,{at:r.now,stopAck:rec.stopNonce,
+  armActual:{...r.sim.armTarget},gripper:r.sim.gripperTarget}));
+ check('R3-STOP','pre-request/no-nonce sample does not confirm, nonce echo does (R4 causal)',
+  preSample&&fbAfterPre===null&&fbNoNonce===null&&rec.feedbackConfirmedAt!==null);}
+
+
+// ===== Round4 re-review fixes =====
+// R4-1 EStop safety channel: ordinary dedup never blocks it (Node + page)
+{const r=rig();r.send('Enable');r.feed();
+ const mv=r.send('Move',{throttle:0.8,steer:0},1000,'shared-1');r.steps(5);
+ const es=r.send('EStop',{},1000,'shared-1');
+ check('R4-ESTOP','Move+EStop same id: estop latches, not DUPLICATE',
+  mv.ok&&es.ok&&r.core.state==='STOPPED'&&r.core.estop&&r.core.cmd.throttle===0,
+  JSON.stringify(es));}
+{let now=0;const core=new ControlCore({now:()=>now,seenCapacity:3});
+ const sim=new SimCarrier('R-02');core.attachWorld(new World());core.attach(sim);
+ core.onTelemetry(sim.telemetry());
+ const send=(a,p,id)=>core.dispatchCommand(P.command(a,p,now,1000,id));
+ send('Enable',{},'e1');send('Move',{throttle:0.8,steer:0},'shared-1');send('Stop',{},'b');
+ const fullNew=send('Stop',{},'c');
+ const es=send('EStop',{},'shared-1');
+ check('R4-ESTOP','full cache + same id: estop still latches',
+  fullNew.code===P.ERR.DEDUP_FULL&&es.ok&&core.state==='STOPPED'&&core.estop,
+  JSON.stringify(es));}
+{const clock={now:0};const page=loadPageAdapters(clock);
+ const c=new page.ControlCore(()=>{});pageCores.push(c);
+ const b=new page.SixWheelArmAdapter();
+ c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.dispatch(page.Intent.simple('Enable'));
+ const mv=page.Intent.move(0.8,0);mv.id='shared-1';
+ const mvOk=c.dispatch(mv);
+ const es=page.Intent.simple('EStop');es.id='shared-1';
+ const esOk=c.dispatch(es);
+ check('R4-ESTOP','page Move+EStop same id: estop latches',
+  mvOk&&esOk&&c.state==='STOPPED'&&c.estop&&c.cmd.throttle===0,'','page-extracted');}
+{const clock={now:0};const page=loadPageAdapters(clock);
+ const c=new page.ControlCore(()=>{});pageCores.push(c);
+ const b=new page.SixWheelArmAdapter();
+ c.seenCapacity=3;c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ const mk=(type,id)=>{const i=page.Intent.simple(type);i.id=id;return i;};
+ c.dispatch(mk('Enable','e1'));
+ const mv=page.Intent.move(0.8,0);mv.id='shared-1';c.dispatch(mv);
+ c.dispatch(mk('Stop','b'));
+ const fullNew=c.dispatch(mk('Stop','c'));
+ const es=c.dispatch(mk('EStop','shared-1'));
+ check('R4-ESTOP','page full cache + same id: estop still latches',
+  !fullNew&&es&&c.state==='STOPPED'&&c.estop,'','page-extracted');}
+// R4-4 EStop replay policy: full cache -> estop -> reset -> replay rejected
+{let now=0;const core=new ControlCore({now:()=>now,seenCapacity:3});
+ const sim=new SimCarrier('R-02');core.attachWorld(new World());core.attach(sim);
+ core.onTelemetry(sim.telemetry());
+ const send=(a,id,issued=now,ttl=1000)=>core.dispatchCommand(P.command(a,{},issued,ttl,id));
+ send('Enable','e1');send('Stop','a');send('Stop','b');
+ const es=send('EStop','estop-1');
+ for(let i=0;i<20;i++){now+=50;sim.step(0.05);core.tick(now);core.onTelemetry(sim.telemetry());}
+ const reset=send('Reset','r1');
+ const replay=send('EStop','estop-1',now-10000,300); // expired envelope too
+ const stateAfterReplay=core.state;
+ const fresh=send('EStop','estop-2');
+ check('R4-REPLAY','full-cache estop recorded; reset+replay (expired) rejected, new estop latches',
+  es.ok&&reset.ok&&!replay.ok&&replay.code===P.ERR.DUPLICATE&&
+  stateAfterReplay==='OFFLINE'&&fresh.ok&&core.state==='STOPPED',
+  'replay='+JSON.stringify(replay));}
+{const clock={now:0};const page=loadPageAdapters(clock);
+ const c=new page.ControlCore(()=>{});pageCores.push(c);
+ const b=new page.SixWheelArmAdapter();
+ c.seenCapacity=3;c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ const mk=(type,id)=>{const i=page.Intent.simple(type);i.id=id;return i;};
+ c.dispatch(mk('Enable','e1'));c.dispatch(mk('Stop','a'));c.dispatch(mk('Stop','b'));
+ const es=c.dispatch(mk('EStop','estop-1'));
+ for(let i=0;i<40;i++){clock.now+=16;b.step(0.016,[]);c.feedTelemetry();}
+ const reset=c.dispatch(mk('Reset','r1'));
+ const replayIntent=mk('EStop','estop-1');
+ replayIntent.issuedAt=clock.now-10000;replayIntent.expiry=clock.now-9000;
+ const replay=c.dispatch(replayIntent);const reason=c.lastRejection.reason;
+ const stateAfterReplay=c.state;
+ const fresh=c.dispatch(mk('EStop','estop-2'));
+ check('R4-REPLAY','page full-cache estop recorded; reset+replay rejected, new estop latches',
+  es&&reset&&!replay&&/重放/.test(reason)&&stateAfterReplay==='OFFLINE'&&
+  fresh&&c.state==='STOPPED',reason,'page-extracted');}
+// R4-2 forged future-timestamp stop feedback (causal nonce barrier)
+{const r=rig();r.send('Enable');
+ for(let i=0;i<10;i++){r.send('Move',{throttle:0.8,steer:0});r.step();}
+ // Sample "generated" before the stop request, future-dated, stopped values.
+ const forged=tele(r,r.core.lastSeq+1,{at:r.now+1000,actualSpeed:0,
+  armActual:{...r.sim.armTarget},gripper:r.sim.gripperTarget});
+ r.send('Stop');const rec=r.core.stopRecord;
+ const accepted=r.core.onTelemetry(forged);
+ const fbForged=rec.feedbackConfirmedAt;
+ const wrongNonce=r.core.onTelemetry(tele(r,r.core.lastSeq+1,
+  {at:r.now,actualSpeed:0,stopAck:'stop-999-forged',
+   armActual:{...r.sim.armTarget},gripper:r.sim.gripperTarget}));
+ const fbWrong=rec.feedbackConfirmedAt;
+ r.sim.seq=r.core.lastSeq;r.stepUntilStopped();r.feed();
+ check('R4-FEEDBACK','future-dated pre-request sample + wrong nonce cannot confirm; adapter nonce echo does',
+  accepted&&fbForged===null&&wrongNonce&&fbWrong===null&&
+  rec.feedbackConfirmedAt!==null&&rec.feedbackConfirmedSeq>r.core.lastSeq-3,
+  'nonce='+rec.stopNonce+' fb='+rec.feedbackConfirmedAt);}
+{const clock={now:0};const page=loadPageAdapters(clock);
+ const c=new page.ControlCore(()=>{});pageCores.push(c);
+ const b=new page.SixWheelArmAdapter();
+ c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.dispatch(page.Intent.simple('Enable'));
+ c.dispatch(page.Intent.move(0.8,0));
+ for(let i=0;i<30;i++){clock.now+=16;b.step(0.016,[]);c.feedTelemetry();}
+ const forged={...b.telemetry(),seq:c.lastSeq+1,at:clock.now+1000,actualSpeed:0,
+  armActual:{...b.armTarget},gripper:b.gripperTarget,stopAck:null};
+ c.dispatch(page.Intent.simple('Stop'));const rec=c.stopRecord;
+ const accepted=c.onTelemetry(forged);
+ const fbForged=rec.feedbackConfirmedAt;
+ b.seq=c.lastSeq;
+ for(let i=0;i<200&&Math.abs(b.speed)>0.05;i++){clock.now+=16;b.step(0.016,[]);c.feedTelemetry();}
+ c.feedTelemetry();
+ check('R4-FEEDBACK','page future-dated pre-request sample cannot confirm; adapter nonce echo does',
+  accepted&&fbForged===null&&rec.feedbackConfirmedAt!==null,
+  'nonce='+rec.stopNonce,'page-extracted');}
+// R4-3 strict telemetry validation differential Node vs page (same inputs)
+{const clock={now:10000};
+ const ncore=new ControlCore({now:()=>clock.now});
+ const nsim=new SimCarrier('R-02');ncore.attachWorld(new World());ncore.attach(nsim);
+ ncore.onTelemetry({...nsim.telemetry(),at:10000});
+ const page=loadPageAdapters(clock);
+ const pcore=new page.ControlCore(()=>{});const pad=new page.SixWheelArmAdapter();
+ pcore.attachWorld(new page.ManipulationWorld());pcore.attach(pad);pcore.feedTelemetry();
+ const base=()=>({kind:'Telemetry',version:3,seq:100,state:'s',pos:{x:0,z:0,heading:0},
+  holding:false,carrierId:'R-02',sessionId:'sess-1',at:10000,actualSpeed:0,
+  targetSpeed:0,gripper:0,armActual:{reach:1.2,height:2.3,lateral:0},stopAck:null});
+ const muts=[
+  ['valid',t=>{}],['at string',t=>t.at='10000'],['at bool',t=>t.at=true],
+  ['at null',t=>t.at=null],['actualSpeed string',t=>t.actualSpeed='0'],
+  ['pos.x string',t=>t.pos.x='0'],['pos array',t=>{t.pos=[0,0];t.pos.x=0;t.pos.z=0;}],
+  ['armActual array',t=>{t.armActual=[];t.armActual.reach=1;t.armActual.height=2;t.armActual.lateral=0;}],
+  ['gripper string',t=>t.gripper='0.5'],['gripper 1',t=>t.gripper=1],
+  ['gripper >1',t=>t.gripper=1.0001],['gripper <0',t=>t.gripper=-0.1],
+  ['actualSpeed 50',t=>t.actualSpeed=50],['actualSpeed >50',t=>t.actualSpeed=50.1],
+  ['pos.x 1000',t=>t.pos.x=1000],['pos.x >1000',t=>t.pos.x=1000.1],
+  ['heading string',t=>t.pos.heading='0'],['holding string',t=>t.holding='false'],
+  ['seq float',t=>t.seq=100.5],['seq string',t=>t.seq='100'],
+  ['at age 500',t=>t.at=9500],['at age 501',t=>t.at=9499],
+  ['at future 1000',t=>t.at=11000],['at future 1001',t=>t.at=11001],
+  ['stopAck number',t=>t.stopAck=42],['stopAck empty',t=>t.stopAck=''],
+  ['stopAck ok',t=>t.stopAck='stop-1-x'],['grip ignored invalid',t=>t.grip='bad'],
+  ['targetSpeed string',t=>t.targetSpeed='0'],['armActual.reach string',t=>t.armActual.reach='1.2'],
+ ];
+ const nRes=muts.map(([n,m])=>{const t=base();m(t);return ncore.onTelemetry(t);});
+ const pRes=muts.map(([n,m])=>{const t=base();m(t);return pcore.onTelemetry(t);});
+ const diffs=muts.filter((_,i)=>nRes[i]!==pRes[i]).map(([n])=>n);
+ check('R4-VALIDATE','telemetry strict validation differential Node/page identical ('+muts.length+' inputs)',
+  diffs.length===0&&nRes[0]===true&&nRes[1]===false,
+  'diffs='+JSON.stringify(diffs)+' node='+JSON.stringify(nRes));}
 
 // ===== M10 metrics integrity =====
 const invariantViolations=allCores.concat(pageCores).reduce((a,c)=>a+c.violations,0);
