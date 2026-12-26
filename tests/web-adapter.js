@@ -10,7 +10,7 @@
 const fs=require('fs'),path=require('path'),vm=require('vm');
 function loadPageAdapters(clock){
  const html=fs.readFileSync(path.join(__dirname,'../index.html'),'utf8');
- const start=html.indexOf('var Intent = {');
+ const start=html.indexOf('var _intentSeq=0;');
  const end=html.indexOf('/* ---------------- 表现层');
  if(start<0||end<0||end<=start)throw new Error('page adapter markers not found');
  const src=html.slice(start,end);

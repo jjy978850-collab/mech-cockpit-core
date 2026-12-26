@@ -5,17 +5,22 @@ const {ControlCore,World}=coreModule;
 const P=require('../core/protocol');
 const {SimCarrier}=require('../sim/simulator');
 const {loadPageAdapters,WebPageCarrier}=require('./web-adapter');
-let pass=0,fail=0,violations=0;const rows=[];
-const stopActualMs=[],watchdogMs=[],estopStopMs=[],placeErrs=[];
-const SAFETY=/^(AC06|AC07|AC10|AC11|M0[1-7]|M10)$/;
-function check(ac,name,cond,detail=''){rows.push({ac,name,ok:!!cond,detail});cond?pass++:fail++;
-  if(!cond){console.log('FAIL',ac,name,detail);if(SAFETY.test(ac))violations++;}}
+let pass=0,fail=0;const rows=[];
+// M10 round2: violations come ONLY from cores' independent invariant
+// monitor (registered cores), never from assertion failures.
+const allCores=[];const cmdResponseMs=[];
+const stopActualMs=[],watchdogMs=[],watchdogTotalMs=[],estopStopMs=[],placeErrs=[];
+const actualStopByReason={disconnect:[],watchdog:[],estop:[],stop:[],fault:[]};
+function check(ac,name,cond,detail='',env='node'){rows.push({ac,name,ok:!!cond,detail,env});cond?pass++:fail++;
+  if(!cond)console.log('FAIL',ac,name,detail);}
 function rig(carrier){
- let now=0;const core=new ControlCore({now:()=>now});
+ let now=0;const core=new ControlCore({now:()=>now});allCores.push(core);
  const sim=carrier||new SimCarrier('R-02');
  const world=new World();core.attachWorld(world);core.attach(sim);
  const api={core,sim,world,get now(){return now;},
-  send:(a,p={},ttl=1000,id)=>core.dispatchCommand(P.command(a,p,now,ttl,id)),
+  send:(a,p={},ttl=1000,id)=>{const t0=process.hrtime.bigint();
+    const r=core.dispatchCommand(P.command(a,p,now,ttl,id));
+    cmdResponseMs.push(Number(process.hrtime.bigint()-t0)/1e6);return r;},
   feed:()=>core.onTelemetry(core.adapter.telemetry()),
   advance:(ms)=>{now+=ms;core.tick(now);},
   step:(dt=0.05)=>{now+=dt*1000;sim.step(dt);core.tick(now);core.updateWorld(dt);api.feed();},
@@ -97,7 +102,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');for(let k=0;k<10;k++){r.sen
  r.core.onDisconnect();
  const targetZero=r.core.targetSpeed()===0&&r.sim.cmd.throttle===0;
  const armFrozen=JSON.stringify(r.sim.armTarget)===JSON.stringify(armAt);
- const ms=r.stepUntilStopped();stopActualMs.push(ms);
+ const ms=r.stepUntilStopped();stopActualMs.push(ms);actualStopByReason.disconnect.push(r.core.stopRecord.actualStopMs);
  check('AC06','disconnect stop actual #'+(i+1),targetZero&&armFrozen&&speedAt>0.5&&Math.abs(r.sim.actualSpeed)<=0.05&&ms>0&&ms<=1500,
   'speedAt='+speedAt.toFixed(2)+' actualStopMs='+ms);}
 for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('Move',{throttle:0.8,steer:0});r.steps(5);
@@ -105,7 +110,8 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('Move',{throttle:0.8
  while(r.core.cmd.throttle!==0&&waited<2000){r.send('Move',{throttle:0.8,steer:0});r.sim.step(0.05);r.advance(50);waited+=50;}
  watchdogMs.push(r.now-lastTele);
  const stoppedCmd=r.core.cmd.throttle===0&&r.core.targetSpeed()===0;
- const ms=r.stepUntilStopped();
+ const ms=r.stepUntilStopped();watchdogTotalMs.push(r.now-lastTele);
+ actualStopByReason.watchdog.push(r.core.stopRecord.actualStopMs);
  check('AC06','watchdog stop actual #'+(i+1),stoppedCmd&&watchdogMs[i]>500&&watchdogMs[i]<=650&&Math.abs(r.sim.actualSpeed)<=0.05,
   'watchdogMs='+watchdogMs[i]+' actualStopMs='+ms);}
 // AC07 expired x10
@@ -307,17 +313,19 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
  const ms=r.stepUntilStopped();
  check('M07','normal stop: target zero now, actual decays, times separate',
   speedAt>1&&recAtRequest.initialSpeed>1&&recAtRequest.actualStoppedAt===null&&
-  r.core.stopRecord.actualStopMs>0&&Math.abs(r.sim.actualSpeed)<=0.05,'actualStopMs='+r.core.stopRecord.actualStopMs);}
+  r.core.stopRecord.actualStopMs>0&&Math.abs(r.sim.actualSpeed)<=0.05,'actualStopMs='+r.core.stopRecord.actualStopMs);
+ actualStopByReason.stop.push(r.core.stopRecord.actualStopMs);}
 {const r=rig();r.send('Enable');r.send('Move',{throttle:0.8,steer:0});for(let i=0;i<20;i++){r.send('Move',{throttle:0.8,steer:0});r.step();}
  const speedAt=Math.abs(r.sim.actualSpeed);r.send('EStop');
  const notInstant=Math.abs(r.sim.actualSpeed)>0.05;
- const ms=r.stepUntilStopped();estopStopMs.push(r.core.stopRecord.actualStopMs);
+ const ms=r.stepUntilStopped();estopStopMs.push(r.core.stopRecord.actualStopMs);actualStopByReason.estop.push(r.core.stopRecord.actualStopMs);
  check('M07','estop: power-cut decay (not teleport zero), arm frozen, measured',
   speedAt>1&&notInstant&&r.core.stopRecord.actualStopMs>0&&r.core.stopRecord.actualStopMs<=600,
   'estopActualStopMs='+r.core.stopRecord.actualStopMs);}
 {const r=rig();r.send('Enable');r.send('Move',{throttle:0.8,steer:0});for(let i=0;i<20;i++){r.send('Move',{throttle:0.8,steer:0});r.step();}
  r.core.injectFault('E2','test');const ms=r.stepUntilStopped();
- check('M07','fault: decay stop measured, latch kept',r.core.state==='FAULT'&&Math.abs(r.sim.actualSpeed)<=0.05&&ms>0);}
+ check('M07','fault: decay stop measured, latch kept',r.core.state==='FAULT'&&Math.abs(r.sim.actualSpeed)<=0.05&&ms>0);
+ actualStopByReason.fault.push(r.core.stopRecord.actualStopMs);}
 // ===== M08 web adapter independence =====
 {const t=transportWeb();
  check('M08','web page adapter independent physics + transport',
@@ -338,18 +346,160 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
  check('M09','web adapter extracted from index.html page code',
   typeof page.SixWheelArmAdapter==='function'&&typeof page.WheeledAdapter==='function'&&
   page.SixWheelArmAdapter.prototype!==SimCarrier.prototype);}
+// ===== Round2 re-review fixes =====
+// R2-M03 stale SAMPLE (not receive time) must not refresh motion permit
+{const r=rig();r.send('Enable');r.advance(10000);
+ const stale=r.core.onTelemetry(tele(r,999,{at:0}));
+ const mv=r.send('Move',{throttle:0.8,steer:0});const cmdAfterRefused=r.sim.cmd.throttle;
+ const freshSameSeq=r.core.onTelemetry(tele(r,999,{at:r.now}));
+ const mv2=r.send('Move',{throttle:0.8,steer:0});
+ check('R2-M03','stale sample at=0 now=10000 rejected, Move refused, seq not consumed',
+  !stale&&!mv.ok&&mv.code===P.ERR.NO_TELEMETRY&&cmdAfterRefused===0&&freshSameSeq&&mv2.ok,
+  'stale='+stale+' mv='+JSON.stringify(mv)+' fresh='+freshSameSeq+' mv2='+JSON.stringify(mv2)+' cmd='+r.sim.cmd.throttle);}
+{const base={carrierId:'R',sessionId:'s',now:10000};
+ const at500=P.validateTelemetry(P.telemetry(1,'s',{x:0,z:0},false,{carrierId:'R',sessionId:'s',at:9500,actualSpeed:0}),base);
+ const at501=P.validateTelemetry(P.telemetry(1,'s',{x:0,z:0},false,{carrierId:'R',sessionId:'s',at:9499,actualSpeed:0}),base);
+ check('R2-M03','sample age boundary 500 ok / 501 stale',at500.ok&&!at501.ok&&at501.code===P.ERR.STALE_TELEMETRY);}
+// R2-M02 independent arm/gripper deadlines, concurrent ops
+{const r=rig();r.send('Enable');r.sim.z=1.8;r.armTo({reach:2,height:0.45,lateral:0});
+ r.send('SetArmTarget',{target:{reach:2.3,height:1.9,lateral:0}});
+ const armDl=r.core.armDeadline;
+ const g=r.send('Gripper',{action:'close'}); // empty grasp d~0.8
+ check('R2-M02','gripper op does not overwrite arm deadline',
+  g.code===P.ERR.EMPTY_GRASP&&r.core.armDeadline===armDl&&r.core.gripperDeadline>r.now,
+  'armDl='+armDl+' gripDl='+r.core.gripperDeadline);
+ const gripDl=r.core.gripperDeadline;
+ r.send('SetArmTarget',{target:{reach:1.5,height:1.9,lateral:0}});
+ check('R2-M02','arm op does not overwrite gripper deadline',r.core.gripperDeadline===gripDl);}
+{const r=rig();r.send('Enable');r.sim.z=1.8;r.armTo({reach:2,height:0.45,lateral:0});
+ r.send('Gripper',{action:'close'}); // gripper deadline +1500, target 1
+ r.send('SetArmTarget',{target:{reach:1.5,height:1.9,lateral:0}});
+ // stuck gripper (actual pinned 0), arm free: gripper expiry freezes only gripper
+ for(let i=0;i<40;i++){r.sim.gripper=0;r.step();}
+ check('R2-M02','gripper deadline freezes gripper only, arm completes',
+  r.core.gripperDeadline===0&&r.sim.gripperTarget<0.2&&Math.abs(r.sim.armActual.height-1.9)<0.05,
+  'armH='+r.sim.armActual.height.toFixed(2));}
+{const r=rig();r.send('Enable');r.sim.z=1.8;r.armTo({reach:2,height:0.45,lateral:0});
+ r.send('SetArmTarget',{target:{reach:2.3,height:1.9,lateral:0}});
+ r.send('Gripper',{action:'close'});
+ const start={...r.sim.armActual};
+ for(let i=0;i<80;i++){r.sim.armActual={...start};r.step();}
+ check('R2-M02','arm deadline freezes arm only, gripper completes',
+  r.core.armDeadline===0&&!r.core.armOnlyPending()&&r.sim.gripper>0.9&&r.sim.gripperTarget===1,
+  'gripper='+r.sim.gripper.toFixed(2));}
+// R2-M07 pure-arm stop record + split fields
+{const r=rig();r.send('Enable');r.send('SetArmTarget',{target:{reach:2.3,height:0.45,lateral:0}});
+ r.steps(3);const pending=r.core.armOnlyPending();r.send('Stop');
+ const rec=r.core.stopRecord;
+ check('R2-M07','pure arm motion Stop generates split stop record',
+  pending&&rec&&rec.reason==='stop'&&rec.initialArmPending&&rec.chassisActualStopMs===0&&
+  rec.targetZeroAt>=rec.requestedAt&&rec.actuatorsActualStoppedAt!==null&&rec.actualStopMs!==null,
+  JSON.stringify(rec));}
+{const r=rig();r.send('Enable');r.send('Move',{throttle:0.8,steer:0});
+ for(let i=0;i<10;i++){r.send('Move',{throttle:0.8,steer:0});r.step();}
+ r.send('SetArmTarget',{target:{reach:2.3,height:1.2,lateral:0}});r.core.onDisconnect();
+ const atReq={...r.core.stopRecord};r.stepUntilStopped();const rec=r.core.stopRecord;
+ check('R2-M07','disconnect record splits request/target-zero/chassis/actuators/all',
+  atReq.actuatorsActualStopMs===0&&atReq.chassisActualStoppedAt===null&&
+  rec.chassisActualStopMs>0&&rec.actualStopMs===rec.chassisActualStopMs&&rec.targetZeroAt===rec.requestedAt,
+  JSON.stringify(rec));}
+// R2-M06 seen lifecycle: expired id reusable, TTL prune, capacity bound
+{const r=rig();r.send('Enable');
+ const expired=r.core.dispatchCommand(P.command('Move',{throttle:1,steer:0},r.now-1000,300,'reuse-1'));
+ const fresh=r.core.dispatchCommand(P.command('Move',{throttle:0,steer:0},r.now,300,'reuse-1'));
+ const dup=r.core.dispatchCommand(P.command('Move',{throttle:0,steer:0},r.now,300,'reuse-1'));
+ check('R2-M06','expired command does not consume id; fresh same id ok, then duplicate rejected',
+  !expired.ok&&expired.code===P.ERR.EXPIRED&&fresh.ok&&!dup.ok&&dup.code===P.ERR.DUPLICATE);}
+{let now=0;const core=new ControlCore({now:()=>now,seenCapacity:3,seenRetentionMs:1000});
+ const sim=new SimCarrier('R-02');core.attachWorld(new World());core.attach(sim);
+ core.onTelemetry(sim.telemetry());
+ const send=(a,id)=>core.dispatchCommand(P.command(a,{},now,1000,id));
+ send('Enable','e1');send('Stop','a');send('Stop','b');send('Stop','c');
+ const bounded=core.seen.size<=3;
+ now+=5000;core.onTelemetry(sim.telemetry());send('Stop','d');
+ check('R2-M06','seen capacity bounded + TTL prune',bounded&&core.seen.size===1,
+  'size='+core.seen.size);}
+// R2-M10 invariant monitor independent of assertion failures
+{let now=0;const core=new ControlCore({now:()=>now});const sim=new SimCarrier('R-02');
+ core.attachWorld(new World());core.attach(sim);core.onTelemetry(sim.telemetry());
+ core.dispatchCommand(P.command('Enable',{},now,1000));
+ core.dispatchCommand(P.command('EStop',{},now,1000));
+ core.cmd={throttle:1,steer:0}; // tamper: live cmd while latched
+ const before=core.violations;core.tick(now);
+ check('R2-M10','invariant monitor counts tampered latched cmd and zeroes it',
+  core.violations>before&&core.cmd.throttle===0,'violations='+core.violations);}
+// R2-PAGE index.html inline core safety gate (extracted page code)
+{const clock={now:0};const page=loadPageAdapters(clock);
+ const c=new page.ControlCore(()=>{}),b=new page.SixWheelArmAdapter();
+ c.attachWorld(new page.ManipulationWorld());c.attach(b);
+ c.dispatch(page.Intent.simple('Enable'));
+ const mvNoTele=c.dispatch(page.Intent.move(1,0));
+ const fed=c.feedTelemetry();const mvOk=c.dispatch(page.Intent.move(1,0));
+ clock.now=10000;
+ const staleTele={...b.telemetry(),at:0,seq:9999};
+ const staleOk=c.onTelemetry(staleTele);
+ const mvStale=c.dispatch(page.Intent.move(1,0));
+ const fed2=c.feedTelemetry();const mvOk2=c.dispatch(page.Intent.move(1,0));
+ check('R2-PAGE','page core telemetry gate: no/stale sample refused, fresh allowed',
+  !mvNoTele&&fed&&mvOk&&!staleOk&&!mvStale&&fed2&&mvOk2&&c.cmd.throttle>0,
+  'session='+c.sessionId,'page-extracted');}
+{const clock={now:0};const page=loadPageAdapters(clock);
+ const c=new page.ControlCore(()=>{}),b=new page.SixWheelArmAdapter();
+ c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.dispatch(page.Intent.simple('Enable'));
+ const invalid=c.dispatch({type:'Move',throttle:1,steer:0});
+ const intent=page.Intent.move(0.5,0);
+ const first=c.dispatch(intent);const dup=c.dispatch(intent);
+ const expired=page.Intent.move(0.5,0);expired.issuedAt=-5000;expired.expiry=-4000;
+ const expRes=c.dispatch(expired);
+ const retry=page.Intent.move(0.5,0);retry.id=expired.id;
+ const retryRes=c.dispatch(retry);
+ check('R2-PAGE','page protocol validation + dedup + expired id reusable',
+  !invalid&&first&&!dup&&!expRes&&retryRes,'','page-extracted');}
+{const clock={now:0};const page=loadPageAdapters(clock);
+ const c=new page.ControlCore(()=>{}),b=new page.SixWheelArmAdapter(),a=new page.WheeledAdapter();
+ c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ const oldTele=b.telemetry();
+ const sw=c.switchTo(a);
+ const oldOk=c.onTelemetry(oldTele);const newOk=c.feedTelemetry();
+ check('R2-PAGE','page session isolation on carrier switch',
+  sw&&!oldOk&&newOk&&c.sessionId===a.sessionId,'','page-extracted');}
+{const clock={now:0};const page=loadPageAdapters(clock);
+ const c=new page.ControlCore(()=>{}),b=new page.SixWheelArmAdapter();
+ c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.dispatch(page.Intent.simple('Enable'));
+ b.x=0;b.z=5.65;b.heading=Math.PI;
+ c.dispatch(page.Intent.armTarget({reach:2,height:0.45,lateral:0}));
+ for(let i=0;i<220;i++){b.step(0.016,[]);c.feedTelemetry();}
+ c.dispatch(page.Intent.armTarget({reach:2.3,height:1.9,lateral:0}));
+ const armDl=c.armDeadline;
+ const g=c.dispatch(page.Intent.gripper('close'));
+ check('R2-PAGE','page arm/gripper deadlines independent',
+  g&&c.armDeadline===armDl&&c.gripperDeadline>clock.now,
+  'armDl='+armDl+' gripDl='+c.gripperDeadline,'page-extracted');}
 // ===== M10 metrics integrity =====
-const metrics={pass,fail,violations,
- cmdResponseMs:0, // synchronous dispatch; reported separately from actual stop
- actualStopMaxMs:Math.max(...stopActualMs,0),
- actualStopAvgMs:stopActualMs.reduce((a,b)=>a+b,0)/Math.max(1,stopActualMs.length),
- watchdogMaxMs:Math.max(...watchdogMs,0),watchdogAvgMs:watchdogMs.reduce((a,b)=>a+b,0)/Math.max(1,watchdogMs.length),
+const invariantViolations=allCores.reduce((a,c)=>a+c.violations,0);
+const avg=a=>a.length?a.reduce((x,y)=>x+y,0)/a.length:0;
+const byEnv={};for(const r of rows){byEnv[r.env]=byEnv[r.env]||{pass:0,fail:0};r.ok?byEnv[r.env].pass++:byEnv[r.env].fail++;}
+const metrics={pass,fail,invariantViolations,byEnv,
+ cmdResponseMs:{n:cmdResponseMs.length,max:Math.max(...cmdResponseMs,0),avg:avg(cmdResponseMs)},
+ actualStopMaxMs:Math.max(...stopActualMs,0),actualStopAvgMs:avg(stopActualMs),
+ watchdogRequestMs:{max:Math.max(...watchdogMs,0),avg:avg(watchdogMs)},
+ watchdogActualStopTotalMs:{max:Math.max(...watchdogTotalMs,0),avg:avg(watchdogTotalMs)},
+ actualStopByReason:Object.fromEntries(Object.entries(actualStopByReason)
+  .map(([k,v])=>[k,{n:v.length,max:Math.max(...v,0),avg:avg(v),values:v}])),
  estopActualStopMs:estopStopMs,placeErrMax:Math.max(...placeErrs.filter(x=>x!=null))};
 check('M10','actual stop times measured with advancing clock (>0, not fabricated 0)',
- stopActualMs.length===10&&stopActualMs.every(x=>x>0)&&watchdogMs.every(x=>x>500),
- JSON.stringify({stopActualMs,watchdogMs}));
-check('M10','violations counter covers safety suite',violations===0,'violations='+violations);
-metrics.pass=pass;metrics.fail=fail;metrics.violations=violations;
+ stopActualMs.length===10&&stopActualMs.every(x=>x>0)&&watchdogMs.every(x=>x>500)&&
+ watchdogTotalMs.every((x,i)=>x>watchdogMs[i]),
+ JSON.stringify({stopActualMs,watchdogMs,watchdogTotalMs}));
+check('M10','cmd response measured (not hardcoded 0), watchdog request != actual total',
+ cmdResponseMs.length>100&&metrics.cmdResponseMs.max>0&&metrics.watchdogActualStopTotalMs.max>metrics.watchdogRequestMs.max,
+ JSON.stringify(metrics.cmdResponseMs));
+check('M10','invariant violations (monitor only) zero across registered cores',
+ invariantViolations===0,'invariantViolations='+invariantViolations+' cores='+allCores.length);
+metrics.pass=pass;metrics.fail=fail;metrics.invariantViolations=invariantViolations;
+metrics.byEnv={};for(const r of rows){metrics.byEnv[r.env]=metrics.byEnv[r.env]||{pass:0,fail:0};r.ok?metrics.byEnv[r.env].pass++:metrics.byEnv[r.env].fail++;}
 console.log(JSON.stringify(metrics,null,1));
 const byAc={};for(const r of rows){byAc[r.ac]=byAc[r.ac]||{p:0,f:0};r.ok?byAc[r.ac].p++:byAc[r.ac].f++;}
 for(const k of Object.keys(byAc).sort())console.log(k,byAc[k].p+' pass',byAc[k].f+' fail');

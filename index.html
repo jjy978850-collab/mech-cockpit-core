@@ -441,19 +441,26 @@ window.addEventListener("error",function(e){
    ================================================================ */
 
 /* ---------------- ② 意图指令层 ---------------- */
+/* 协议 v3（与 core/protocol.js 同步）：kind/version/id/issuedAt/expiry。
+   时钟假设：页面 performance.now() 为单一单调时钟，遥测采样 at 与核心
+   同钟；新鲜度按采样时间判（<=500ms），旧采样迟到不刷新运动许可。 */
+var _intentSeq=0;
+function _intent(type,ttlMs,fields){
+  var now=performance.now(), o={kind:"Command",version:3,id:"cmd-"+(++_intentSeq),
+    type:type,issuedAt:now,ttlMs:ttlMs,expiry:now+ttlMs};
+  for(var k in fields) o[k]=fields[k];
+  return o;
+}
 var Intent = {
   move: function(throttle, steer){
-    return {type:"Move", throttle:clamp(throttle,-1,1), steer:clamp(steer,-1,1),
-            issuedAt:performance.now(), ttlMs:300};
+    return _intent("Move",300,{throttle:clamp(throttle,-1,1), steer:clamp(steer,-1,1)});
   },
-  simple: function(type){ return {type:type, issuedAt:performance.now(), ttlMs:300}; },
-  armPose: function(pose){ return {type:"SetArmPose", pose:pose, issuedAt:performance.now(), ttlMs:1000}; },
+  simple: function(type){ return _intent(type,300,{}); },
+  armPose: function(pose){ return _intent("SetArmPose",1000,{pose:pose}); },
   /* V0.2：末端目标（载体局部坐标：reach 前伸 / height 高度 / lateral 横移，单位 m） */
-  armTarget: function(t){ return {type:"SetArmTarget",
-    target:{reach:t.reach, height:t.height, lateral:t.lateral},
-    issuedAt:performance.now(), ttlMs:1000}; },
-  gripper: function(action){ return {type:"Gripper", action:action,
-    issuedAt:performance.now(), ttlMs:1000}; }
+  armTarget: function(t){ return _intent("SetArmTarget",1000,
+    {target:{reach:t.reach, height:t.height, lateral:t.lateral}}); },
+  gripper: function(action){ return _intent("Gripper",1000,{action:action}); }
 };
 /* V0.2 作业世界：方块 / 作业区 / 放置区。属于环境，不属于某个载体；
    中枢用它做抓取与放置判定，适配器只报告末端与夹爪实测。 */
@@ -490,6 +497,10 @@ function ControlCore(onEvent){
   /* V0.2 任务层：世界 + 流程判定都在中枢，UI 不能绕过 */
   this.world = null;
   this.task = null;
+  /* 协议/会话/遥测门（与 canonical core 同步） */
+  this.sessionCounter=0; this.sessionId=null; this.lastSeq=-1;
+  this.lastTelemetryAt=null; this.lastTelemetryReceivedAt=null;
+  this.seen=new Map(); this.armDeadline=0; this.gripperDeadline=0;
   this._resetTaskStats();
 }
 ControlCore.prototype._resetTaskStats=function(){
@@ -498,30 +509,72 @@ ControlCore.prototype._resetTaskStats=function(){
     lastPlacement:null, lastEvent:"任务待开始"};
 };
 ControlCore.prototype.attachWorld=function(world){ this.world=world; };
+ControlCore.prototype._newSession=function(adapter){
+  this.sessionId="sess-"+(++this.sessionCounter);
+  if(adapter) adapter.sessionId=this.sessionId;
+  this.lastSeq=-1; this.lastTelemetryAt=null; this.lastTelemetryReceivedAt=null;
+};
+ControlCore.prototype.telemetryFresh=function(now){
+  now=(now===undefined?performance.now():now);
+  return this.lastTelemetryAt!==null && now-this.lastTelemetryAt<=500;
+};
+/* 遥测入口校验：kind/version/载体/会话/序号单调/采样年龄<=500ms。
+   旧采样（at 过期）即使刚收到也拒绝，且不刷新运动许可、不消费序号。 */
+ControlCore.prototype.onTelemetry=function(t){
+  if(!this.adapter||!t||typeof t!=="object") return false;
+  if(t.kind!=="Telemetry"||t.version!==3) return false;
+  if(t.carrierId!==this.adapter.id||t.sessionId!==this.sessionId) return false;
+  if(!Number.isInteger(t.seq)||t.seq<0||t.seq<=this.lastSeq) return false;
+  if(!isFinite(t.at)||!isFinite(t.actualSpeed)) return false;
+  var now=performance.now();
+  if(t.at>now+1000||now-t.at>500) return false;
+  this.lastSeq=t.seq; this.lastTelemetryAt=t.at; this.lastTelemetryReceivedAt=now;
+  return true;
+};
+ControlCore.prototype.feedTelemetry=function(){
+  return this.adapter?this.onTelemetry(this.adapter.telemetry()):false;
+};
+ControlCore.prototype._requireTelemetry=function(intent){
+  if(this.telemetryFresh()) return false;
+  this.reject(intent,"无新鲜有效遥测（采样<=500ms），运动指令拒绝");
+  return true; // true = blocked
+};
 ControlCore.prototype.attach = function(adapter){
   /* 仅供首次初始化；已初始化后 attach 等同换载体，走 switchTo 交接协议，
      绝不清急停/故障锁存（M01）。 */
   if(this.adapter) return this.switchTo(adapter);
   this.adapter = adapter;
   this.cmd = {throttle:0, steer:0}; this.lastMoveAt = 0;
-  adapter.safeInitialize();
+  adapter.safeInitialize(); this._newSession(adapter);
   if(this.estop){ this.state="STOPPED"; adapter.halted=true; }
   else if(this.fault){ this.state="FAULT"; }
   else if(adapter.fault){ this.fault={code:adapter.fault,label:"载体自带故障"}; this.state="FAULT"; }
   else this.state = "OFFLINE";
   return true;
 };
-ControlCore.prototype._freezeActuators=function(){
-  var a=this.adapter; if(!a) return;
-  if(a.armActual&&a.armTarget) a.armTarget={reach:a.armActual.reach,height:a.armActual.height,lateral:a.armActual.lateral};
-  if(a.gripper!==undefined) a.gripperTarget=a.gripper;
+ControlCore.prototype._freezeArm=function(){
+  var a=this.adapter;
+  if(a&&a.armActual&&a.armTarget) a.armTarget={reach:a.armActual.reach,height:a.armActual.height,lateral:a.armActual.lateral};
+  this.armDeadline=0;
 };
-ControlCore.prototype._armPending=function(){
+ControlCore.prototype._freezeGripper=function(){
+  var a=this.adapter;
+  if(a&&a.gripper!==undefined) a.gripperTarget=a.gripper;
+  this.gripperDeadline=0;
+};
+ControlCore.prototype._freezeActuators=function(){ this._freezeArm(); this._freezeGripper(); };
+ControlCore.prototype._armOnlyPending=function(){
   var a=this.adapter; if(!a||!a.armActual||!a.armTarget) return false;
   return Math.abs(a.armTarget.reach-a.armActual.reach)>0.02||
          Math.abs(a.armTarget.height-a.armActual.height)>0.02||
-         Math.abs(a.armTarget.lateral-a.armActual.lateral)>0.02||
-         Math.abs((a.gripperTarget||0)-(a.gripper||0))>0.02;
+         Math.abs(a.armTarget.lateral-a.armActual.lateral)>0.02;
+};
+ControlCore.prototype._gripperPending=function(){
+  var a=this.adapter; if(!a||a.gripper===undefined) return false;
+  return Math.abs((a.gripperTarget||0)-(a.gripper||0))>0.02;
+};
+ControlCore.prototype._armPending=function(){
+  return this._armOnlyPending()||this._gripperPending();
 };
 ControlCore.prototype.speedLimit = function(){
   return this.adapter ? this.adapter.capabilities.maxSpeed : 0;
@@ -544,9 +597,39 @@ ControlCore.prototype._zeroCmd = function(){
   this.cmd = {throttle:0, steer:0};
   if(this.adapter) this.adapter.apply(this.cmd);
 };
+ControlCore.prototype._validateIntent=function(intent){
+  var KNOWN={Enable:1,Disable:1,Stop:1,EStop:1,Reset:1,Move:1,SetArmPose:1,SetArmTarget:1,Gripper:1,ResetTask:1};
+  if(!intent||typeof intent!=="object") return "指令非对象";
+  if(intent.kind!=="Command") return "kind 必须为 Command";
+  if(intent.version!==3) return "不支持的协议版本 "+intent.version;
+  if(typeof intent.id!=="string"||!intent.id||intent.id.length>128) return "指令 id 非法";
+  if(!KNOWN[intent.type]) return "未知指令类型 "+intent.type;
+  if(!isFinite(intent.issuedAt)||!isFinite(intent.expiry)) return "issuedAt/expiry 必须有限数";
+  if(intent.expiry<=intent.issuedAt||intent.expiry-intent.issuedAt>60000) return "expiry/TTL 非法";
+  var now=performance.now();
+  if(intent.issuedAt>now+1000) return "issuedAt 超前时钟";
+  function fin(v,a,b){ return typeof v==="number"&&isFinite(v)&&v>=a&&v<=b; }
+  if(intent.type==="Move"&&(!fin(intent.throttle,-2,2)||!fin(intent.steer,-2,2))) return "Move 参数非法";
+  if(intent.type==="SetArmTarget"){
+    var t=intent.target||{};
+    if(!fin(t.reach,-10,10)||!fin(t.height,-10,10)||!fin(t.lateral,-10,10)) return "末端目标参数非法";
+  }
+  if(intent.type==="SetArmPose"&&(typeof intent.pose!=="string"||!intent.pose)) return "pose 非法";
+  if(intent.type==="Gripper"&&intent.action!=="close"&&intent.action!=="open") return "夹爪动作非法";
+  return null;
+};
 ControlCore.prototype.dispatch = function(intent){
   var s = this.state;
-  if(!intent || !intent.type) return this.reject({type:"?"},"空指令");
+  var verr=this._validateIntent(intent);
+  if(verr) return this.reject(intent&&intent.type?intent:{type:"?"},"协议校验拒绝："+verr);
+  var nowMs=performance.now();
+  /* 过期先于去重写入：过期指令不消费 id，可同 id 重发 */
+  if(nowMs>intent.expiry&&intent.type!=="EStop")
+    return this.reject(intent,"指令已过期（"+Math.round(nowMs-intent.issuedAt)+"ms），拒绝执行");
+  for(var e of this.seen) if(e[1]<nowMs) this.seen.delete(e[0]);
+  while(this.seen.size>=4096) this.seen.delete(this.seen.keys().next().value);
+  if(this.seen.has(intent.id)) return this.reject(intent,"重复指令 id，拒绝重复执行");
+  this.seen.set(intent.id,Math.max(intent.expiry,nowMs)+60000);
   switch(intent.type){
     case "Enable":
       if(s==="STOPPED" || this.estop) return this.reject(intent,"急停锁存未解除：先停稳复位（Reset→OFFLINE），再 Enable");
@@ -579,7 +662,8 @@ ControlCore.prototype.dispatch = function(intent){
         return this.reject(intent,"载体未停稳（实际速度 "+this.adapter.telemetry().actualSpeed.toFixed(2)+" m/s），拒绝复位");
       this.adapter.clearFault(); this.adapter.halted=false;
       this.fault=null; this.estop=false;
-      this._zeroCmd(); this.state="OFFLINE";
+      this._zeroCmd(); this._freezeActuators(); this.state="OFFLINE";
+      this._newSession(this.adapter);
       this.emit("sys","复位完成 → OFFLINE（须重新 Enable 才能操作）"); return true;
     case "SetArmPose": {
       if(s!=="READY" && s!=="ACTIVE")
@@ -587,6 +671,7 @@ ControlCore.prototype.dispatch = function(intent){
       var cap=this.adapter.capabilities;
       if(cap.poses.indexOf(intent.pose)<0)
         return this.reject(intent,this.adapter.id+" 不支持姿态 "+intent.pose+"（能力："+cap.actuator+"，支持 "+cap.poses.join("/")+"）");
+      if(this._requireTelemetry(intent)) return false;
       if(cap.arm){
         /* 机械臂姿态预设 = 末端目标预设，仍走同一条校验路径 */
         var preset={stow:{reach:1.2,height:2.3,lateral:0},
@@ -610,7 +695,12 @@ ControlCore.prototype.dispatch = function(intent){
          t.lateral<ws.lateral[0]||t.lateral>ws.lateral[1])
         return this.reject(intent,"末端目标超工作空间：前 "+t.reach.toFixed(2)+"/高 "+t.height.toFixed(2)+"/横 "+t.lateral.toFixed(2)+
           " m，允许 前 "+ws.reach.join("~")+" 高 "+ws.height.join("~")+" 横 "+ws.lateral.join("~")+"，目标保持不变");
+      if(this._requireTelemetry(intent)) return false;
+      var dist=Math.max(Math.abs(t.reach-this.adapter.armActual.reach),
+        Math.abs(t.height-this.adapter.armActual.height),
+        Math.abs(t.lateral-this.adapter.armActual.lateral));
       this.adapter.armTarget={reach:t.reach,height:t.height,lateral:t.lateral};
+      this.armDeadline=performance.now()+dist/1.05*1000+1500;
       return true;
     }
     case "Gripper": return this._gripper(intent);
@@ -636,9 +726,7 @@ ControlCore.prototype.dispatch = function(intent){
         return this.reject(intent,"状态 "+s+" 拒绝 Move"+(s==="OFFLINE"?"（先 Enable）":"（锁存未解除）"));
       if(!isFinite(intent.throttle) || !isFinite(intent.steer))
         return this.reject(intent,"Move 参数非有限数，拒绝");
-      var age=performance.now()-intent.issuedAt;
-      if(age>intent.ttlMs)
-        return this.reject(intent,"Move 指令已过期（"+Math.round(age)+"ms > TTL "+intent.ttlMs+"ms），拒绝执行");
+      if((intent.throttle||intent.steer)&&this._requireTelemetry(intent)) return false;
       /* 限速：核心钳制油门，载体永远收不到超限指令 */
       this.cmd = {throttle:clamp(intent.throttle,-0.55,1), steer:clamp(intent.steer,-1,1)};
       this.lastMoveAt = intent.issuedAt;
@@ -674,6 +762,7 @@ ControlCore.prototype._gripper=function(intent){
     return this.reject(intent,"状态 "+s+" 拒绝夹爪指令（锁存时夹爪冻结）");
   if(!a.capabilities.arm)
     return this.reject(intent,a.id+" 无机械臂/夹爪，抓取指令拒绝——切到 R-02");
+  if(this._requireTelemetry(intent)) return false;
   var speed=Math.abs(a.telemetry().actualSpeed);
   if(intent.action==="close"){
     if(a.holding) return this.reject(intent,"已持有方块，重复夹紧拒绝（先搬运到放置区再释放）");
@@ -686,7 +775,7 @@ ControlCore.prototype._gripper=function(intent){
       return this.reject(intent,"距离方块 "+d.toFixed(2)+" m，超出抓取包络（≤0.60m 才可抓），远距离抓取拒绝，夹爪保持张开");
     }
     this.task.graspAttempts++;
-    a.gripperTarget=1;
+    a.gripperTarget=1; this.gripperDeadline=performance.now()+1500;
     if(d<=0.6){
       a.holding=true; this.world.cube.held=true; this.world.cube.falling=false;
       this.task.lastEvent="抓取成功（距离 "+d.toFixed(2)+" m），方块已持有";
@@ -703,7 +792,7 @@ ControlCore.prototype._gripper=function(intent){
       return this.reject(intent,"夹爪已张开且未持有，无可释放");
     if(a.holding && speed>0.5)
       return this.reject(intent,"行驶中禁止释放（实际速度 "+speed.toFixed(2)+" m/s），停车后再松开，避免方块甩出");
-    a.gripperTarget=0;
+    a.gripperTarget=0; this.gripperDeadline=performance.now()+1500;
     if(a.holding){
       a.holding=false;
       var c=this.world.cube; c.held=false; c.falling=true;
@@ -801,7 +890,7 @@ ControlCore.prototype.switchTo = function(next){
   if(old){ old.apply({throttle:0,steer:0}); old.cmd={throttle:0,steer:0}; }
   this.adapter=next;
   this.cmd={throttle:0,steer:0}; this.lastMoveAt=0;
-  next.safeInitialize();
+  next.safeInitialize(); this._newSession(next); this._freezeActuators();
   if(next.fault){
     this.fault={code:next.fault,label:"载体自带故障，未清除"};
     this.state="FAULT";
@@ -840,6 +929,20 @@ ControlCore.prototype.tick = function(now){
     this._zeroCmd(); this.state="READY";
     this.emit("sys","Move 指令超时(>300ms 未刷新) → 自动停车 READY，目标速度归零");
   }
+  /* 遥测看门狗：采样过期且有执行器在动 → 全停冻结（持有保持） */
+  var moving=(this.cmd.throttle!==0||this.cmd.steer!==0)||this._armPending();
+  if(this.canOperate()&&moving&&!this.telemetryFresh(now)){
+    this._zeroCmd(); this._freezeActuators();
+    if(this.state==="ACTIVE") this.state="READY";
+    this.emit("sys","遥测采样过期(>500ms) → 全执行器冻结停车");
+  }
+  /* 臂/夹爪独立目标期限：互不覆盖、互不冻结对方 */
+  if(this.canOperate()&&this.armDeadline&&now>this.armDeadline&&this._armOnlyPending()){
+    this._freezeArm(); this.emit("warn","机械臂目标期限超时 → 臂冻结于实际位置");
+  }
+  if(this.canOperate()&&this.gripperDeadline&&now>this.gripperDeadline&&this._gripperPending()){
+    this._freezeGripper(); this.emit("warn","夹爪目标期限超时 → 夹爪冻结于实际位置");
+  }
 };
 ControlCore.prototype.reject = function(intent,why){
   this.lastRejection={type:intent.type, reason:why, at:performance.now()};
@@ -874,6 +977,7 @@ function BaseAdapter(id,capabilities,accel,turnRate,startX,startZ,startHeading){
   this.x=startX; this.z=startZ; this.heading=startHeading;
   this.speed=0; this.battery=92; this.fault=null; this.contact=false;
   this.halted=false; this.holding=false;
+  this.seq=0; this.sessionId=null;
   this.cmd={throttle:0,steer:0};
   this.pose="stow";
   var p=ARM_POSES.stow;
@@ -935,7 +1039,9 @@ BaseAdapter.prototype.step=function(dt,obstacles){
 };
 BaseAdapter.prototype.telemetry=function(){
   var deg=((this.heading*180/Math.PI)%360+360)%360;
-  return {carrierId:this.id,
+  return {kind:"Telemetry",version:3,seq:++this.seq,sessionId:this.sessionId,
+          at:performance.now(),state:"page",pos:{x:this.x,z:this.z,heading:this.heading},
+          holding:!!this.holding,carrierId:this.id,
           targetSpeed:this.targetSpeed(), actualSpeed:this.speed, speed:this.speed,
           headingDeg:deg, battery:this.battery, x:this.x, z:this.z,
           fault:this.fault, contact:this.contact, pose:this.pose,
@@ -1408,7 +1514,7 @@ function onCoreEvent(kind,msg){
 function switchCarrier(id){
   clearDriveInput();   // 交接前清残留输入，新载体不继承油门
   if(core.switchTo(adapters[id])){
-    activeAdapter=adapters[id];
+    activeAdapter=adapters[id]; core.feedTelemetry();
     $("carrierA").classList.toggle("on",id==="R-01");
     $("carrierB").classList.toggle("on",id==="R-02");
     document.querySelectorAll("#poseRow button[data-pose]").forEach(function(x){
@@ -1568,6 +1674,7 @@ function pulseLayer(id){ layerPulse[id]=performance.now(); }
 function frame(){
   var dt=Math.min(clock.getDelta(),0.05), t=clock.elapsedTime, now=performance.now();
   /* ①② 输入产生意图（持续刷新，停手即过期） */
+  core.feedTelemetry();
   var intent=readDriveIntent();
   if(intent){
     pulseLayer("ly-input"); pulseLayer("ly-intent");
@@ -1581,6 +1688,7 @@ function frame(){
     obs=obstacles.concat([{x:world.cube.x,z:world.cube.z,r:0.42}]);
   adapters["R-01"].step(dt,obs);
   adapters["R-02"].step(dt,obs);
+  core.feedTelemetry();
   core.updateWorld(dt);
   if(cubeMesh && world){
     cubeMesh.position.set(world.cube.x,world.cube.y,world.cube.z);
@@ -1657,13 +1765,13 @@ function runSelfTests(render){
   function fresh(){
     var a=new WheeledAdapter(), b=new SixWheelArmAdapter();
     var c=new ControlCore(function(){});
-    c.attach(a);
+    c.attach(a); c.feedTelemetry();
     return {c:c,a:a,b:b};
   }
   function drive(c,adapter,seconds,obs){
-    c.dispatch(Intent.move(1,0));
+    c.feedTelemetry(); c.dispatch(Intent.move(1,0));
     var steps=Math.round(seconds/0.016);
-    for(var i=0;i<steps;i++){ c.dispatch(Intent.move(1,0)); adapter.step(0.016,obs||[]); }
+    for(var i=0;i<steps;i++){ c.feedTelemetry(); c.dispatch(Intent.move(1,0)); adapter.step(0.016,obs||[]); }
   }
   function settle(c,adapter){
     for(var i=0;i<600 && Math.abs(adapter.telemetry().actualSpeed)>0.15;i++) adapter.step(0.016,[]);
@@ -1736,7 +1844,7 @@ function runSelfTests(render){
     var grabR01=f.c.dispatch(Intent.armPose("grab"));
     var rej=f.c.lastRejection.reason;
     var cruiseR01=f.c.dispatch(Intent.armPose("cruise"));
-    f.c.switchTo(f.b); f.c.dispatch(Intent.simple("Enable"));
+    f.c.switchTo(f.b); f.c.feedTelemetry(); f.c.dispatch(Intent.simple("Enable"));
     var grabR02=f.c.dispatch(Intent.armPose("grab"));
     for(var i=0;i<200;i++) f.b.step(0.016,[]);
     var tm=f.b.telemetry();
@@ -1752,12 +1860,12 @@ function runSelfTests(render){
   function freshTask(){
     var b=new SixWheelArmAdapter(), w=new ManipulationWorld();
     var c=new ControlCore(function(){});
-    c.attachWorld(w); c.attach(b);
+    c.attachWorld(w); c.attach(b); c.feedTelemetry();
     c.dispatch(Intent.simple("Enable"));
     return {c:c,b:b,w:w};
   }
   function stepAll(f,n,obs){
-    for(var i=0;i<n;i++){ f.b.step(0.016,obs||[]); f.c.updateWorld(0.016); }
+    for(var i=0;i<n;i++){ f.b.step(0.016,obs||[]); f.c.feedTelemetry(); f.c.updateWorld(0.016); }
   }
   function aimAtCube(f){
     f.b.x=0; f.b.z=5; f.b.heading=Math.PI; f.b.speed=0;
@@ -1799,7 +1907,7 @@ function runSelfTests(render){
     var oorOk=!oor&&f.b.armTarget.reach===before;
     f.c.dispatch(Intent.armTarget({reach:1.5,height:1.9,lateral:0})); stepAll(f,160);
     var cubeZ0=f.w.cube.z;
-    for(var i=0;i<110;i++){ f.c.dispatch(Intent.move(1,0)); f.b.step(0.016,[]); f.c.updateWorld(0.016); }
+    for(var i=0;i<110;i++){ f.c.feedTelemetry(); f.c.dispatch(Intent.move(1,0)); f.b.step(0.016,[]); f.c.updateWorld(0.016); }
     var g=f.c.gripperWorld();
     var followOk=f.b.holding&&Math.abs(f.w.cube.x-g.x)<0.01&&Math.abs(f.w.cube.z-g.z)<0.01&&f.w.cube.z<cubeZ0-2;
     check("V0.2 正常抓取、搬运随夹爪、超范围拒绝",
@@ -1819,7 +1927,7 @@ function runSelfTests(render){
     f.c.dispatch(Intent.armTarget({reach:2.0,height:0.45,lateral:0})); stepAll(f,120);
     var regrab=f.c.dispatch(Intent.gripper("close")); stepAll(f,60);
     f.c.dispatch(Intent.armTarget({reach:1.5,height:1.9,lateral:0})); stepAll(f,160);
-    for(var i=0;i<420 && f.b.z>-3.4;i++){ f.c.dispatch(Intent.move(1,0)); f.b.step(0.016,[]); f.c.updateWorld(0.016); }
+    for(var i=0;i<420 && f.b.z>-3.4;i++){ f.c.feedTelemetry(); f.c.dispatch(Intent.move(1,0)); f.b.step(0.016,[]); f.c.updateWorld(0.016); }
     f.c.dispatch(Intent.simple("Stop")); stepAll(f,220);
     f.c.dispatch(Intent.armTarget({reach:1.5,height:0.5,lateral:0})); stepAll(f,160);
     var relIn=f.c.dispatch(Intent.gripper("open")); stepAll(f,80);
@@ -1833,7 +1941,7 @@ function runSelfTests(render){
     var f=freshTask(); aimAtCube(f);
     f.c.dispatch(Intent.gripper("close")); stepAll(f,60);
     f.c.dispatch(Intent.armTarget({reach:1.5,height:1.9,lateral:0.6}));
-    for(var i=0;i<40;i++){ f.c.dispatch(Intent.move(1,0)); f.b.step(0.016,[]); f.c.updateWorld(0.016); }
+    for(var i=0;i<40;i++){ f.c.feedTelemetry(); f.c.dispatch(Intent.move(1,0)); f.b.step(0.016,[]); f.c.updateWorld(0.016); }
     f.c.dispatch(Intent.simple("EStop"));
     var arm0=JSON.stringify(f.b.armActual), grip0=f.b.gripper;
     stepAll(f,90);
@@ -1844,7 +1952,7 @@ function runSelfTests(render){
     settle(f.c,f.b);
     f.c.dispatch(Intent.simple("Reset")); f.c.dispatch(Intent.simple("Enable"));
     var obs=[{x:f.b.x,z:f.b.z-3,r:0.6}];
-    for(var j=0;j<300;j++){ f.c.dispatch(Intent.move(1,0)); f.b.step(0.016,obs); f.c.updateWorld(0.016); }
+    for(var j=0;j<300;j++){ f.c.feedTelemetry(); f.c.dispatch(Intent.move(1,0)); f.b.step(0.016,obs); f.c.updateWorld(0.016); }
     var tm=f.b.telemetry();
     check("V0.2 急停全停与碰撞反馈",
       estopOk&&tm.contact&&tm.actualSpeed===0&&tm.targetSpeed>4&&f.b.holding,
@@ -1874,7 +1982,7 @@ core=new ControlCore(onCoreEvent);
 world=new ManipulationWorld();
 core.attachWorld(world);
 activeAdapter=adapters["R-02"];   // V0.2 任务载体：六轮+机械臂
-core.attach(activeAdapter);
+core.attach(activeAdapter); core.feedTelemetry();
 $("carrierA").classList.remove("on"); $("carrierB").classList.add("on");
 wireUI(); refreshUI(); runSelfTests(false);
 window.__cockpit={core:core,adapters:adapters,Intent:Intent,ControlCore:ControlCore,

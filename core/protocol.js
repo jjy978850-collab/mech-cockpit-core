@@ -2,7 +2,13 @@
 // Unified protocol: units m, m/s, ms; version 3.
 // M06: runtime validation at the single entry point. Invalid messages are
 // rejected without mutating core state.
+// Clock assumption: command/telemetry timestamps and the core clock share
+// one monotonic time base (same host/process, or NTP-synced within
+// CLOCK_SKEW_MS). Telemetry freshness is judged on the SAMPLE time `at`,
+// never on receive time: a sample older than TELEMETRY_MAX_AGE_MS at
+// reception is stale and must not refresh the motion permit.
 const VERSION=3;
+const TELEMETRY_MAX_AGE_MS=500;
 const ERR={OK:0,EXPIRED:1001,DUPLICATE:1002,UNSUPPORTED:1003,ILLEGAL_STATE:1004,LATCHED:1005,OUT_OF_WORKSPACE:1006,FAR_GRASP:1007,EMPTY_GRASP:1008,DISCONNECTED:1009,STALE_TELEMETRY:1010,INVALID:1011,NO_TELEMETRY:1012};
 const ACTIONS=new Set(['Enable','Disable','Stop','EStop','Reset','Move','SetArmPose','SetArmTarget','Gripper','ResetTask','ForceResetTask']);
 const MAX_TTL_MS=60000, CLOCK_SKEW_MS=1000;
@@ -77,6 +83,12 @@ function validateTelemetry(t,ctx={}){
   for(const k of['reach','height','lateral'])if(!fin(t.armActual[k],-10,10))return bad('armActual.'+k+' finite');}
  if(!fin(t.at,-1e15,1e15))return bad('at timestamp required finite');
  if(ctx.now!==undefined&&t.at>ctx.now+CLOCK_SKEW_MS)return bad('telemetry timestamp in future');
+ // M03 round2: stale SAMPLE rejected even if just received. Age is
+ // receive-now minus sample-at; boundary age==MAX is still fresh.
+ const maxAge=ctx.maxAgeMs??TELEMETRY_MAX_AGE_MS;
+ if(ctx.now!==undefined&&ctx.now-t.at>maxAge)
+  return{ok:false,code:ERR.STALE_TELEMETRY,
+   reason:'stale telemetry sample age '+(ctx.now-t.at)+'ms > '+maxAge+'ms'};
  return{ok:true};
 }
-module.exports={VERSION,ERR,ACTIONS,command,telemetry,capability,fault,event,validateCommand,validateTelemetry};
+module.exports={VERSION,ERR,ACTIONS,TELEMETRY_MAX_AGE_MS,CLOCK_SKEW_MS,command,telemetry,capability,fault,event,validateCommand,validateTelemetry};

@@ -32,3 +32,36 @@ M10 metrics separate cmd response / watchdog delay / actual stop; violations cou
 Page inline core patched for M01/M02/M05 (attach latch, actuator freeze, ResetTask guards).
 Page still has its own inline ControlCore; canonical cross-env core is core/control-core.js,
 proven against the page adapter in tests. Full page migration to module import pending http serving.
+
+## Round2 re-review fixes (M02/M03/M06/M07/M09/M10 + page gate)
+Pass: 147 / Fail: 0 (original 131 retained; +15 R2 checks, M10 +1).
+By environment: node 143 pass, page-extracted 4 pass (index.html inline
+core extracted via tests/web-adapter.js; NOT a real-browser run).
+Invariant violations (core monitor only, registered cores): 0.
+- R2-M03 telemetry sample age: validateTelemetry rejects sample age
+  >500ms (STALE_TELEMETRY), core anchors freshness to sample `at`, stale
+  sample does not refresh permit nor consume seq. Clock assumption:
+  shared monotonic clock (protocol.js header). Boundary 500 ok/501 stale.
+- R2-M02 arm/gripper independent deadlines (core + page); concurrent-op
+  tests prove neither overwrites the other and expiry freezes only its own.
+- R2-PAGE index.html inline core synced: protocol v3 intent validation,
+  dedup seen (TTL/capacity, expired id reusable), session rotation on
+  attach/switch/reset, telemetry gate (no/stale sample refused), watchdog
+  freeze, independent deadlines; frame feeds telemetry each frame.
+  Integration tests run the extracted page core (attach index.html, full
+  suite reproduces: node tests/run.js).
+- R2-M07 stopRecord split: requestedAt/targetZeroAt/chassisActualStopMs/
+  actuatorsActualStopMs/actualStopMs; pure-arm Stop also records.
+- R2-M10 violations = invariant monitor only (tamper test proves counting;
+  assertion failures no longer counted); cmdResponseMs measured via hrtime
+  (n=2090, max ~1-2ms, avg ~0.01ms, varies per run); watchdog request
+  550ms vs actual-stop total 1050ms reported separately.
+- R2-M06 seen Map lifecycle: expiry checked before consuming id (expired
+  id reusable), retention 60s TTL prune, capacity 4096 oldest-evicted
+  (opts seenCapacity/seenRetentionMs for tests).
+- Actual stop by reason (ms): disconnect n=10 max/avg 350; watchdog
+  (request->actual) n=10 500 (total from last sample 1050); estop 250;
+  stop 650; fault 650.
+Anomalies retained: first R2 run 3 fails — page _requireTelemetry returned
+reject()'s false so gate did not block (real bug, fixed); 2 test assertion
+bugs (cmd checked after re-accept, gripper freeze target = actual not 0).
