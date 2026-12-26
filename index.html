@@ -470,12 +470,16 @@ var Intent = {
   reset: function(core){ return _intent("Reset",5000,
     {confirm:true,latchGen:core.latchGeneration,resetNonce:core.resetNonce}); },
   /* V0.4 控制权仲裁意图：身份由注册表绑定，自声明类型/优先级不采信 */
-  acquire: function(ownerId,ttlMs){ return _intent("AcquireControl",1000,
-    {ownerId:ownerId,ttlMs:ttlMs}); },
-  renew: function(lease,ttlMs){ return _intent("RenewControl",1000,
-    {ownerId:lease.ownerId,leaseId:lease.leaseId,generation:lease.generation,ttlMs:ttlMs}); },
-  release: function(lease){ return _intent("ReleaseControl",1000,
-    {ownerId:lease.ownerId,leaseId:lease.leaseId,generation:lease.generation}); },
+  /* 仲裁信封身份绑定：source.ownerId 必须与 params ownerId 一致；
+     无信封仅本地手动通道（核心裁决），Intent 构造默认带信封。 */
+  acquire: function(ownerId,ttlMs){ var i=_intent("AcquireControl",1000,
+    {ownerId:ownerId,ttlMs:ttlMs}); i.source={ownerId:ownerId}; return i; },
+  renew: function(lease,ttlMs){ var i=_intent("RenewControl",1000,
+    {ownerId:lease.ownerId,leaseId:lease.leaseId,generation:lease.generation,ttlMs:ttlMs});
+    i.source={ownerId:lease.ownerId,leaseId:lease.leaseId,generation:lease.generation}; return i; },
+  release: function(lease){ var i=_intent("ReleaseControl",1000,
+    {ownerId:lease.ownerId,leaseId:lease.leaseId,generation:lease.generation});
+    i.source={ownerId:lease.ownerId,leaseId:lease.leaseId,generation:lease.generation}; return i; },
   withSource: function(intent,lease){ intent.source={ownerId:lease.ownerId,
     leaseId:lease.leaseId,generation:lease.generation}; return intent; }
 };
@@ -597,6 +601,25 @@ ControlCore.prototype._cancelPending=function(reason){
   this._arbEvent("handover-cancelled",{ownerId:p.ownerId,reason:reason});
   return true;
 };
+ControlCore.prototype._atStandstill=function(){
+  return !!this.adapter&&Math.abs(this._adapterSpeed())<=0.05&&!this._armPending();
+};
+/* 统一交接状态：无主不等于可授权。抢占、释放后申请、到期后申请
+   只要未停稳都进同一 pendingHandover，先停旧意图，停稳才授予。 */
+ControlCore.prototype._beginHandover=function(ownerId,ttl,now,fromOwnerId,stopReason){
+  this._arbEvent(fromOwnerId?"preempt-start":"handover-start",
+    {ownerId:ownerId,fromOwnerId:fromOwnerId||null});
+  this._stopAll(stopReason); if(this.state==="ACTIVE") this.state="READY";
+  this.pendingHandover={ownerId:ownerId,sourceType:this.sources[ownerId],ttlMs:ttl,
+    requestedAt:now,deadlineAt:now+this.handoverTimeoutMs,
+    carrierId:this.adapter.id,sessionId:this.sessionId,
+    fromOwnerId:fromOwnerId||null};
+  this._advanceArbitration(now);
+  if(this.lease&&this.lease.ownerId===ownerId)
+    return {lease:this.leaseSnapshot()};
+  var pend={},k; for(k in this.pendingHandover) pend[k]=this.pendingHandover[k];
+  return {pending:pend};
+};
 ControlCore.prototype._advanceArbitration=function(nowRaw){
   var now=this._arbNow(nowRaw);
   if(this.lease&&now>=this.lease.expiresAt)
@@ -604,9 +627,10 @@ ControlCore.prototype._advanceArbitration=function(nowRaw){
   if(this.pendingHandover){
     var p=this.pendingHandover;
     if(now>=p.deadlineAt) this._cancelPending("handover-timeout");
-    else if(this.adapter&&Math.abs(this._adapterSpeed())<=0.05&&!this._armPending()){
+    else if(this._atStandstill()){
       this.pendingHandover=null;
-      this._grantLease(p.ownerId,p.ttlMs,now,"preempt-handover");
+      this._grantLease(p.ownerId,p.ttlMs,now,
+        p.fromOwnerId?"preempt-handover":"standstill-handover");
       if(this.state==="ACTIVE") this.state="READY";
     }
   }
@@ -623,7 +647,23 @@ ControlCore.prototype._arbReject=function(intent,code,why){
   this.reject(intent,why,code);
   return {ok:false,code:code,reason:why};
 };
+/* 仲裁来源身份绑定：带信封必须 source.ownerId===ownerId；无信封
+   仅本地手动通道。冒充一律 INVALID 1011，不消费 commandId。 */
+ControlCore.prototype._arbIdentityError=function(intent){
+  if(intent.source){
+    if(intent.source.ownerId!==intent.ownerId)
+      return this._arbReject(intent,1011,"INVALID 信封身份 "+
+        intent.source.ownerId+" 与主体 "+intent.ownerId+" 不一致");
+    if(!this.sources[intent.source.ownerId])
+      return this._arbReject(intent,1020,"UNKNOWN_SOURCE 未知来源 "+intent.source.ownerId);
+  }else if(intent.ownerId!=="local-manual"){
+    return this._arbReject(intent,1011,
+      "INVALID 无信封仅本地手动通道，"+intent.ownerId+" 须出示 source 信封");
+  }
+  return null;
+};
 ControlCore.prototype._acquire=function(intent,now){
+  var idErr=this._arbIdentityError(intent); if(idErr) return idErr;
   var ownerId=intent.ownerId;
   if(!this.sources[ownerId])
     return this._arbReject(intent,1020,"UNKNOWN_SOURCE 未知来源 "+ownerId);
@@ -636,8 +676,14 @@ ControlCore.prototype._acquire=function(intent,now){
   var ttl=intent.ttlMs||10000;
   if(this.pendingHandover)
     return this._arbReject(intent,1019,"HANDOVER_PENDING 交接进行中");
-  if(!this.lease)
+  if(!this.lease){
+    if(!this._atStandstill()){
+      var h=this._beginHandover(ownerId,ttl,now,null,"handover-wait-standstill");
+      if(h.lease) return {ok:true,code:0,lease:h.lease};
+      return {ok:true,code:0,pending:h.pending};
+    }
     return {ok:true,code:0,lease:this._grantLease(ownerId,ttl,now,"acquire")};
+  }
   if(this.lease.ownerId===ownerId)
     return this._arbReject(intent,1021,"ALREADY_OWNER 已是持有者，续租走 RenewControl");
   if(this._priorityOf(ownerId)<=this._priorityOf(this.lease.ownerId)){
@@ -645,18 +691,12 @@ ControlCore.prototype._acquire=function(intent,now){
     return this._arbReject(intent,1018,"PRIORITY 低/同级不能抢占 "+this.lease.ownerId);
   }
   var from=this.lease.ownerId; this.lease=null;
-  this._arbEvent("preempt-start",{ownerId:ownerId,fromOwnerId:from});
-  this._stopAll("preempt"); if(this.state==="ACTIVE") this.state="READY";
-  this.pendingHandover={ownerId:ownerId,sourceType:this.sources[ownerId],ttlMs:ttl,
-    requestedAt:now,deadlineAt:now+this.handoverTimeoutMs,
-    carrierId:this.adapter.id,sessionId:this.sessionId,fromOwnerId:from};
-  this._advanceArbitration(now);
-  if(this.lease&&this.lease.ownerId===ownerId)
-    return {ok:true,code:0,lease:this.leaseSnapshot()};
-  var pend={},k; for(k in this.pendingHandover) pend[k]=this.pendingHandover[k];
-  return {ok:true,code:0,pending:pend};
+  var h=this._beginHandover(ownerId,ttl,now,from,"preempt");
+  if(h.lease) return {ok:true,code:0,lease:h.lease};
+  return {ok:true,code:0,pending:h.pending};
 };
 ControlCore.prototype._renew=function(intent,now){
+  var idErr=this._arbIdentityError(intent); if(idErr) return idErr;
   if(!this.sources[intent.ownerId])
     return this._arbReject(intent,1020,"UNKNOWN_SOURCE 未知来源 "+intent.ownerId);
   if(!this.lease) return this._arbReject(intent,1014,"NO_LEASE 无租约可续");
@@ -668,6 +708,7 @@ ControlCore.prototype._renew=function(intent,now){
   return {ok:true,code:0,lease:this.leaseSnapshot()};
 };
 ControlCore.prototype._release=function(intent,now){
+  var idErr=this._arbIdentityError(intent); if(idErr) return idErr;
   if(!this.sources[intent.ownerId])
     return this._arbReject(intent,1020,"UNKNOWN_SOURCE 未知来源 "+intent.ownerId);
   if(!this.lease) return this._arbReject(intent,1014,"NO_LEASE 无租约可释放");
@@ -1120,12 +1161,17 @@ ControlCore.prototype._validateIntent=function(intent){
   if((intent.type==="RenewControl"||intent.type==="ReleaseControl")&&
      (typeof intent.ownerId!=="string"||typeof intent.leaseId!=="string"||
       !Number.isInteger(intent.generation))) return "租约凭证字段非法";
+  if((intent.type==="AcquireControl"||intent.type==="RenewControl"||
+      intent.type==="ReleaseControl")&&intent.source&&
+     intent.source.ownerId!==intent.ownerId)
+    return {msg:"source.ownerId 必须与 ownerId 一致（身份绑定）",code:1011};
   return null;
 };
 ControlCore.prototype.dispatch = function(intent){
   var s = this.state;
   var verr=this._validateIntent(intent);
-  if(verr) return this.reject(intent&&intent.type?intent:{type:"?"},"协议校验拒绝："+verr);
+  if(verr) return this.reject(intent&&intent.type?intent:{type:"?"},
+    "协议校验拒绝："+(verr.msg||verr),verr.code||null);
   var nowRaw=performance.now();
   var effNow=this._arbNow(nowRaw);
   var leaseBefore=this.lease;
@@ -1141,6 +1187,8 @@ ControlCore.prototype.dispatch = function(intent){
   /* V0.4 仲裁动作：去重按来源隔离，失败不消费 id */
   if(intent.type==="AcquireControl"||intent.type==="RenewControl"||
      intent.type==="ReleaseControl"){
+    var idErr=this._arbIdentityError(intent);
+    if(idErr){ this.lastArbResult=idErr; return false; }
     if(nowRaw>intent.expiry) return this.reject(intent,"仲裁指令已过期",1001);
     var akey=ownerId+":"+intent.id;
     if(this.seen.has(akey)) return this.reject(intent,"重复指令 id（同来源）",1002);
@@ -1171,12 +1219,8 @@ ControlCore.prototype.dispatch = function(intent){
      R5 Reset：只豁免普通去重/满缓存（锁存恢复不可被堵死），不豁免
      过期，且必须绑定当前锁存代际（_dispatchSwitch 校验）；失败不
      消费安全 id（停稳后同 id 可重试），成功才记入安全日志。 */
-  /* 页面手动通道：Enable 按下即操作者重新申请本地租约再启动
-     （Reset/切换/重连后旧租约已失效，不自动恢复运动） */
-  if(intent.type==="Enable"&&!intent.source&&!this.lease&&
-     !this.pendingHandover&&!this.estop&&!this.fault&&this.connected)
-    this._acquire({type:"AcquireControl",ownerId:"local-manual",
-      ttlMs:this.manualLeaseTtlMs},nowMs);
+  /* 核心层不隐式授权：无租约 Enable 一律 NO_LEASE（与 Node 一致）。
+     页面便捷在 UI 层显式申请本地租约后再 Enable（enableLocal）。 */
   if(intent.type==="EStop"){
     var skey=ownerId+":"+intent.type+":"+intent.id;
     if(this.estopSeen.has(skey))
@@ -2077,6 +2121,15 @@ function clearDriveInput(){
 }
 /* 输入丢失：先清本地输入源（防 keyup 丢失后按键粘住持续刷新指令），
    再由中枢清零运动指令。超时/失焦/断开/退出 XR 共用此入口。 */
+/* UI 层便捷（非核心隐式授权）：操作者按启动时显式申请本地手动
+   租约，再发 Enable；无租约直接 Enable 核心一律 NO_LEASE 拒绝。
+   交接等待停稳/锁存时不绕过，Enable 由核心如实拒绝。 */
+function enableLocal(c){
+  c=c||core;
+  if(!c.lease&&!c.pendingHandover&&!c.estop&&!c.fault&&c.connected)
+    c.dispatch(Intent.acquire("local-manual",c.manualLeaseTtlMs));
+  return c.dispatch(Intent.simple("Enable"));
+}
 function handleInputLoss(source){
   clearDriveInput();
   if(typeof core!=="undefined" && core) core.inputLost(source);
@@ -2097,7 +2150,7 @@ addEventListener("keydown",function(e){
   if(["ArrowUp","ArrowDown","ArrowLeft","ArrowRight"," "].indexOf(e.key)>=0) e.preventDefault();
   input.keys[e.key.toLowerCase()]=true;
   if(e.key===" " && !e.repeat) core.dispatch(Intent.simple("Stop"));
-  if((e.key==="Enter") && !e.repeat) core.dispatch(Intent.simple("Enable"));
+  if((e.key==="Enter") && !e.repeat) enableLocal(core);
   var k=e.key.toLowerCase();
   if(k==="i") nudgeArm("reach",0.12);
   if(k==="k") nudgeArm("reach",-0.12);
@@ -2132,7 +2185,7 @@ function readDriveIntent(){
       if(Math.abs(p.axes[1])>0.14) th+=-p.axes[1];
       if(Math.abs(p.axes[0])>0.14) st+=-p.axes[0];
       var b0=!!(p.buttons[0]&&p.buttons[0].pressed), b1=!!(p.buttons[1]&&p.buttons[1].pressed);
-      if(b0&&!input.padPrev[0]) core.dispatch(Intent.simple("Enable"));
+      if(b0&&!input.padPrev[0]) enableLocal(core);
       if(b1&&!input.padPrev[1]) core.dispatch(Intent.simple("Stop"));
       input.padPrev=[b0,b1];
       break;
@@ -2284,7 +2337,7 @@ function refreshUI(){
   }else fl.style.display="none";
 }
 function wireUI(){
-  $("btnEnable").onclick=function(){ core.dispatch(Intent.simple("Enable")); refreshUI(); };
+  $("btnEnable").onclick=function(){ enableLocal(core); refreshUI(); };
   $("btnStop").onclick=function(){ core.dispatch(Intent.simple("Stop")); refreshUI(); };
   $("btnEstop").onclick=function(){ clearDriveInput(); core.dispatch(Intent.simple("EStop")); refreshUI(); };
   $("btnReset").onclick=function(){ core.dispatch(Intent.reset(core)); refreshUI(); };
@@ -2532,7 +2585,7 @@ function runSelfTests(render){
     var grabR01=f.c.dispatch(Intent.armPose("grab"));
     var rej=f.c.lastRejection.reason;
     var cruiseR01=f.c.dispatch(Intent.armPose("cruise"));
-    f.c.switchTo(f.b); f.c.feedTelemetry(); f.c.dispatch(Intent.simple("Enable"));
+    f.c.switchTo(f.b); f.c.feedTelemetry(); enableLocal(f.c);
     var grabR02=f.c.dispatch(Intent.armPose("grab"));
     for(var i=0;i<200;i++) f.b.step(0.016,[]);
     var tm=f.b.telemetry();
@@ -2638,7 +2691,7 @@ function runSelfTests(render){
     var estopOk=frozen&&armRejected&&f.c.cmd.throttle===0&&f.b.telemetry().targetSpeed===0&&f.b.holding;
     /* 碰撞：复位重启后持方块撞障碍，实际归零、持有保持 */
     settle(f.c,f.b);
-    f.c.dispatch(Intent.reset(f.c)); f.c.dispatch(Intent.simple("Enable"));
+    f.c.dispatch(Intent.reset(f.c)); enableLocal(f.c);
     var obs=[{x:f.b.x,z:f.b.z-3,r:0.6}];
     for(var j=0;j<300;j++){ f.c.feedTelemetry(); f.c.dispatch(Intent.move(1,0)); f.b.step(0.016,obs); f.c.updateWorld(0.016); }
     var tm=f.b.telemetry();

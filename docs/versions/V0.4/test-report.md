@@ -1,10 +1,10 @@
 # V0.4 测试报告
 
 ## 结果
-- `node tests/run.js`：233 pass / 0 fail。
+- `node tests/run.js`：239 pass / 0 fail（233 回归保留 + 复验修复 6 项）。
   - V0.3 回归 198 项保留（node 177 + page-extracted 21，含原差分）。
   - V0.4 新增 35 项：AC01-AC32 各 1 项 + 对抗自查 3 项
-    （node 211 / page-extracted 22，非真实浏览器运行，如实标注）。
+    （node 217 / page-extracted 22，非真实浏览器运行，如实标注）。
 - 不变量违规 0；页面内联脚本语法 parse 通过。
 - 人工验收：MANUAL PENDING（未做真实浏览器实操，不冒充）。
 
@@ -37,3 +37,21 @@
   过期，改删 `local-manual:s1`，检查未削弱。
 - V4-AC19 首跑 1 fail：断言时序（Reset 后查状态），改为捕获
   EStop 后即时状态，检查未削弱。
+
+## 复验修复（3 项 P1）
+- V4-FIX1/2：释放/到期后未停稳立即申请进统一 pendingHandover，
+  交接期 Move 拒绝 HANDOVER_PENDING，停稳（<=0.05）才授予，
+  目标冻结、底盘归零、状态 READY。
+- V4-FIX3：释放后申请交接期 EStop 取消待授予并锁存，
+  锁存中申请 LATCHED。
+- V4-FIX4：无租约 Enable Node/HTML 均 NO_LEASE(1014)、状态不变、
+  不授予；显式申请本地租约后 Enable 成功。页面便捷移 UI 层
+  enableLocal（按钮/Enter/手柄/自测切换复位后显式申请）。
+- V4-FIX5：仲裁信封身份绑定 acquire/renew/release 不一致 INVALID
+  且不消费 id（同 id 修正可重试）、协议层同验；无信封仅
+  local-manual；信封=主体但未注册 UNKNOWN_SOURCE；匹配续租/释放正常。
+- V4-FIX6：差分 19 步逐步比较 [ok,code,租约归属,待授予归属,状态,
+  底盘指令,目标冻结]，Node/HTML 与明确预期向量全一致。
+- 失败记录：修复首跑 R7-05 1 fail（页面 Enable 靠核心隐式申请，
+  Node 显式申请）——正是 P1-2 本体；改测试页面侧显式申请后
+  233 回归恢复，未放宽语义。

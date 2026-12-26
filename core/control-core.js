@@ -137,6 +137,23 @@ class ControlCore{
   this.pendingHandover=null;
   this._arbEvent('handover-cancelled',{ownerId:p.ownerId,reason});
   return true;}
+ _atStandstill(){return !!this.adapter&&
+  Math.abs(this._adapterSpeed())<=STOPPED_EPS&&!this.armPending();}
+ // 统一交接状态：无主不等于可授权。抢占、释放后申请、到期后申请
+ // 只要未停稳都进同一 pendingHandover，先停旧意图（冻结目标、底盘
+ // 归零），停稳才授予；期间普通指令 HANDOVER_PENDING，EStop 取消。
+ _beginHandover(ownerId,ttl,now,fromOwnerId,stopReason){
+  this._arbEvent(fromOwnerId?'preempt-start':'handover-start',
+   {ownerId,fromOwnerId:fromOwnerId||null});
+  this._stopAll(stopReason);if(this.state==='ACTIVE')this.state='READY';
+  this.pendingHandover={ownerId,sourceType:this.sources[ownerId],ttlMs:ttl,
+   requestedAt:now,deadlineAt:now+this.handoverTimeoutMs,
+   carrierId:this.adapter.id,sessionId:this.sessionId,
+   fromOwnerId:fromOwnerId||null};
+  this._advanceArbitration(now);
+  if(this.lease&&this.lease.ownerId===ownerId)
+   return{lease:this.leaseSnapshot(now)};
+  return{pending:{...this.pendingHandover}};}
  // 入口与 tick 都推进：到期回收、交接超时/停稳授予。边界确定：
  // 有效区间 [grantedAt,expiresAt)；交接截止与停稳同刻超时优先。
  _advanceArbitration(nowRaw=this.now()){
@@ -146,9 +163,9 @@ class ControlCore{
   if(this.pendingHandover){
    const p=this.pendingHandover;
    if(now>=p.deadlineAt)this._cancelPending('handover-timeout',now);
-   else if(this.adapter&&Math.abs(this._adapterSpeed())<=STOPPED_EPS&&!this.armPending()){
+   else if(this._atStandstill()){
     this.pendingHandover=null;
-    this._grantLease(p.ownerId,p.ttlMs,now,'preempt-handover');
+    this._grantLease(p.ownerId,p.ttlMs,now,p.fromOwnerId?'preempt-handover':'standstill-handover');
     if(this.state==='ACTIVE')this.state='READY';}}
   return now;}
  _selfDeclaredMismatch(ownerId,claim){
@@ -156,7 +173,26 @@ class ControlCore{
   if(claim.sourceType!==undefined&&claim.sourceType!==t)return true;
   if(claim.priority!==undefined&&claim.priority!==this._priorityOf(ownerId))return true;
   return false;}
+ // 仲裁来源身份绑定：带 source 信封必须 source.ownerId===params.ownerId
+ // （信封身份与申请/续租/释放主体一致，注册表再验类型）；无信封仅
+ // 本地手动通道（params.ownerId 必须 local-manual），其余来源必须
+ // 出示信封。冒充高优先级/他人租约一律 INVALID，不消费 commandId。
+ _arbIdentityError(p,cmd){
+  if(cmd&&cmd.source){
+   if(cmd.source.ownerId!==p.ownerId)
+    return this.reject(cmd,ERR.INVALID,
+     'source envelope owner '+cmd.source.ownerId+
+     ' != params owner '+p.ownerId+', identity not bound');
+   if(!this.sources[cmd.source.ownerId])
+    return this.reject(cmd,ERR.UNKNOWN_SOURCE,'unknown source '+cmd.source.ownerId);
+  }else if(p.ownerId!=='local-manual'){
+   return this.reject(cmd,ERR.INVALID,
+    'no source envelope: only local-manual channel, '+p.ownerId+
+    ' must present source envelope');
+  }
+  return null;}
  _acquire(p,cmd,now){
+  const idErr=this._arbIdentityError(p,cmd);if(idErr)return idErr;
   const ownerId=p.ownerId;
   if(!this.sources[ownerId])
    return this.reject(cmd,ERR.UNKNOWN_SOURCE,'unknown source '+ownerId);
@@ -169,7 +205,14 @@ class ControlCore{
   const ttl=p.ttlMs??10000;
   if(this.pendingHandover)
    return this.reject(cmd,ERR.HANDOVER_PENDING,'handover pending to '+this.pendingHandover.ownerId);
-  if(!this.lease){const lease=this._grantLease(ownerId,ttl,now,'acquire');
+  if(!this.lease){
+   // 释放/到期/断线后无主但未停稳：不直接授予，进统一交接等待停稳。
+   if(!this._atStandstill()){
+    const h=this._beginHandover(ownerId,ttl,now,null,'handover-wait-standstill');
+    if(h.lease)return{...this.ok(cmd,'control granted after standstill '+ownerId),lease:h.lease};
+    return{...this.ok(cmd,'handover pending: ownerless but not at standstill, awaiting standstill'),
+     pending:h.pending};}
+   const lease=this._grantLease(ownerId,ttl,now,'acquire');
    return{...this.ok(cmd,'control granted '+ownerId),lease};}
   if(this.lease.ownerId===ownerId)
    return this.reject(cmd,ERR.ALREADY_OWNER,'already owner, use RenewControl');
@@ -178,19 +221,15 @@ class ControlCore{
     holder:this.lease.ownerId});
    return this.reject(cmd,ERR.PRIORITY,
     this.sources[ownerId]+' cannot preempt '+this.lease.sourceType+' '+this.lease.ownerId);}
-  // 两阶段抢占：先撤销旧租约并停旧意图，再登记待授予；停稳才授予。
+  // 两阶段抢占与无主申请共用同一交接状态：先撤销旧租约并停旧
+  // 意图，再登记待授予；停稳才授予。
   const from=this.lease.ownerId;this.lease=null;
-  this._arbEvent('preempt-start',{ownerId,fromOwnerId:from});
-  this._stopAll('preempt');if(this.state==='ACTIVE')this.state='READY';
-  this.pendingHandover={ownerId,sourceType:this.sources[ownerId],ttlMs:ttl,
-   requestedAt:now,deadlineAt:now+this.handoverTimeoutMs,
-   carrierId:this.adapter.id,sessionId:this.sessionId,fromOwnerId:from};
-  this._advanceArbitration(now);
-  if(this.lease&&this.lease.ownerId===ownerId)
-   return{...this.ok(cmd,'control preempted from '+from),lease:this.leaseSnapshot(now)};
+  const h=this._beginHandover(ownerId,ttl,now,from,'preempt');
+  if(h.lease)return{...this.ok(cmd,'control preempted from '+from),lease:h.lease};
   return{...this.ok(cmd,'handover pending: old intent stopped, awaiting standstill'),
-   pending:{...this.pendingHandover}};}
+   pending:h.pending};}
  _renew(p,cmd,now){
+  const idErr=this._arbIdentityError(p,cmd);if(idErr)return idErr;
   if(!this.sources[p.ownerId])
    return this.reject(cmd,ERR.UNKNOWN_SOURCE,'unknown source '+p.ownerId);
   if(!this.lease)return this.reject(cmd,ERR.NO_LEASE,'no lease to renew');
@@ -201,6 +240,7 @@ class ControlCore{
   this._arbEvent('renewed',{ownerId:p.ownerId,leaseId:l.leaseId,generation:l.generation});
   return{...this.ok(cmd,'lease renewed'),lease:this.leaseSnapshot(now)};}
  _release(p,cmd,now){
+  const idErr=this._arbIdentityError(p,cmd);if(idErr)return idErr;
   if(!this.sources[p.ownerId])
    return this.reject(cmd,ERR.UNKNOWN_SOURCE,'unknown source '+p.ownerId);
   if(!this.lease)return this.reject(cmd,ERR.NO_LEASE,'no lease to release');
@@ -459,6 +499,7 @@ class ControlCore{
   const retainUntil=Math.max(cmd.expiry,now)+this.seenRetentionMs;
   // 仲裁动作：去重按来源隔离，失败不消费 id（可重试）。
   if(['AcquireControl','RenewControl','ReleaseControl'].includes(cmd.action)){
+   const idErr=this._arbIdentityError(cmd.params,cmd);if(idErr)return idErr;
    if(nowRaw>cmd.expiry)return this.reject(cmd,ERR.EXPIRED,'expired arbitration command');
    const key=ownerId+':'+cmd.id;
    if(this.seen.has(key))return this.reject(cmd,ERR.DUPLICATE,'duplicate command id for source');

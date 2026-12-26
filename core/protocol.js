@@ -111,6 +111,10 @@ function validateCommand(cmd,now){
   case 'AcquireControl':
    if(typeof p.ownerId!=='string'||!p.ownerId||p.ownerId.length>64)
     return bad('ownerId must be non-empty string <=64');
+   // 身份绑定（结构层）：信封主体必须与 params 主体一致；
+   // 无信封仅本地手动通道由核心注册表层裁决。
+   if(cmd.source&&cmd.source.ownerId!==p.ownerId)
+    return bad('source.ownerId must equal params.ownerId (identity binding)');
    if(p.ttlMs!==undefined&&!fin(p.ttlMs,100,600000))return bad('ttlMs in [100,600000]');
    break;
   case 'RenewControl':
@@ -121,6 +125,8 @@ function validateCommand(cmd,now){
     return bad('leaseId must be non-empty string <=128');
    if(!Number.isInteger(p.generation)||p.generation<0)
     return bad('generation must be non-negative integer');
+   if(cmd.source&&cmd.source.ownerId!==p.ownerId)
+    return bad('source.ownerId must equal params.ownerId (identity binding)');
    if(cmd.action==='RenewControl'&&p.ttlMs!==undefined&&!fin(p.ttlMs,100,600000))
     return bad('ttlMs in [100,600000]');
    break;
