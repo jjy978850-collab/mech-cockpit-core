@@ -9,21 +9,29 @@ const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 class SimCarrier{
  constructor(id,opts={}){this.id=id;this.kind=opts.kind||'node-sim';
   this.obstacles=opts.obstacles||[{x:0,z:8,r:1.2}];
-  this.capabilities=capability(id,{label:id,maxSpeed:opts.maxSpeed||7.5,arm:opts.arm!==false,
-   armRate:1.5,actuator:opts.arm===false?'wheels':'arm',
-   poses:opts.arm===false?['stow','cruise']:['stow','cruise','reach','grab'],
-   workspace:{reach:[0.8,2.6],height:[0.3,2.6],lateral:[-1.2,1.2]}});
+  // V0.4 能力缺失型载体：capabilities 如实声明 arm/gripper/poses/
+  // workspace/maxSpeed，中枢只读能力、不按 id 特判。
+  this.capabilities=capability(id,{label:opts.label||id,maxSpeed:opts.maxSpeed||7.5,
+   arm:opts.arm!==false,gripper:opts.gripper!==undefined?opts.gripper:opts.arm!==false,
+   armRate:opts.armRate||1.5,actuator:opts.actuator||(opts.arm===false?'wheels':'arm'),
+   poses:opts.poses||(opts.arm===false?['stow','cruise']:['stow','cruise','reach','grab']),
+   workspace:opts.workspace!==undefined?opts.workspace:{reach:[0.8,2.6],height:[0.3,2.6],lateral:[-1.2,1.2]}});
+  this.startX=opts.startX||0;this.startZ=opts.startZ??-12;this.startHeading=opts.startHeading||0;
   this.seq=0;this.sessionId=null;this.nowFn=null;this.safeInitialize();}
- safeInitialize(){this.x=0;this.z=-12;this.heading=0;this.cmd={throttle:0,steer:0};
-  this.actualSpeed=0;this.contact=false;this.holding=false;this.gripperTarget=0;this.gripper=0;
-  this.armTarget={reach:1.2,height:2.3,lateral:0};this.armActual={...this.armTarget};
-  this.halted=false;this.fault=null;this.pose='stow';}
+ safeInitialize(){this.x=this.startX;this.z=this.startZ;this.heading=this.startHeading;
+  this.cmd={throttle:0,steer:0};
+  this.actualSpeed=0;this.contact=false;this.holding=false;
+  if(this.capabilities.arm){this.gripperTarget=0;this.gripper=0;
+   this.armTarget={reach:1.2,height:2.3,lateral:0};this.armActual={...this.armTarget};}
+  else{delete this.gripperTarget;delete this.gripper;delete this.armTarget;delete this.armActual;}
+  this.halted=false;this.fault=null;this.pose=this.capabilities.poses[0];}
  apply(cmd){this.cmd={...cmd};}
  setArmPose(p){this.pose=p;}
  setFault(c){this.fault=c;} clearFault(){this.fault=null;}
- freezeActuators(){this.armTarget={...this.armActual};this.gripperTarget=this.gripper;}
- resetManipulation(){this.holding=false;this.gripperTarget=0;this.gripper=0;
-  this.armTarget={reach:1.2,height:2.3,lateral:0};}
+ freezeActuators(){if(this.capabilities.arm){this.armTarget={...this.armActual};this.gripperTarget=this.gripper;}}
+ resetManipulation(){this.holding=false;
+  if(this.capabilities.arm){this.gripperTarget=0;this.gripper=0;
+   this.armTarget={reach:1.2,height:2.3,lateral:0};}}
  step(dt){
   if(this.halted||this.fault){
    // Power cut: chassis decays (emergency 20 / fault 8 m/s^2), arm frozen.
@@ -37,9 +45,10 @@ class SimCarrier{
   if(Math.abs(this.actualSpeed)<0.005&&target===0)this.actualSpeed=0;
   this.heading+=this.cmd.steer*0.9*dt*(this.actualSpeed>=0?1:-1);
   this._integrate(dt);
-  for(const k of['reach','height','lateral'])
-    this.armActual[k]+=clamp(this.armTarget[k]-this.armActual[k],-1.5*dt,1.5*dt);
-  this.gripper+=clamp(this.gripperTarget-this.gripper,-3*dt,3*dt);
+  if(this.capabilities.arm){
+   for(const k of['reach','height','lateral'])
+     this.armActual[k]+=clamp(this.armTarget[k]-this.armActual[k],-1.5*dt,1.5*dt);
+   this.gripper+=clamp(this.gripperTarget-this.gripper,-3*dt,3*dt);}
  }
  _integrate(dt){
   let nx=this.x+Math.sin(this.heading)*this.actualSpeed*dt;
@@ -48,11 +57,12 @@ class SimCarrier{
   for(const o of this.obstacles){if(Math.hypot(nx-o.x,nz-o.z)<o.r+0.6){this.contact=true;nx=this.x;nz=this.z;this.actualSpeed=0;}}
   this.x=nx;this.z=nz;
  }
- telemetry(){return telemetry(++this.seq,'sim',{x:this.x,z:this.z,heading:this.heading},this.holding,
-  {carrierId:this.id,sessionId:this.sessionId,at:this.nowFn?this.nowFn():0,
-   actualSpeed:this.actualSpeed,targetSpeed:this.cmd.throttle*this.capabilities.maxSpeed,
-   contact:this.contact,gripper:this.gripper,armActual:{...this.armActual},
-   stopAck:this.stopAckNonce??null});}
+ telemetry(){const extra={carrierId:this.id,sessionId:this.sessionId,
+   at:this.nowFn?this.nowFn():0,actualSpeed:this.actualSpeed,
+   targetSpeed:this.cmd.throttle*this.capabilities.maxSpeed,
+   contact:this.contact,stopAck:this.stopAckNonce??null,pose:this.pose};
+  if(this.capabilities.arm){extra.gripper=this.gripper;extra.armActual={...this.armActual};}
+  return telemetry(++this.seq,'sim',{x:this.x,z:this.z,heading:this.heading},this.holding,extra);}
 }
 if(require.main===module){
  const {ControlCore,World}=require('../core/control-core');
@@ -68,4 +78,8 @@ if(require.main===module){
  send('Stop');for(let i=0;i<20;i++){now+=50;sim.step(0.05);core.tick(now);core.onTelemetry(sim.telemetry());}
  console.log('stopped actual',sim.actualSpeed.toFixed(2),'stopRecord',JSON.stringify(core.stopRecord));
 }
-module.exports={SimCarrier};
+// V0.4 第三种载体：巡检 R-03，无臂无夹爪、慢速、park/scan 姿态、无工作空间。
+function surveyCarrier(){return new SimCarrier('R-03',{arm:false,gripper:false,
+ maxSpeed:2.2,actuator:'gimbal',label:'R-03 survey',poses:['park','scan'],
+ workspace:null,startX:8,startZ:-12,startHeading:0});}
+module.exports={SimCarrier,surveyCarrier};

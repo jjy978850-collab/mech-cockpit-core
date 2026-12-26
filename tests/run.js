@@ -3,7 +3,7 @@ const fs=require('fs'),path=require('path'),crypto=require('crypto');
 const coreModule=require('../core/control-core');
 const {ControlCore,World}=coreModule;
 const P=require('../core/protocol');
-const {SimCarrier}=require('../sim/simulator');
+const {SimCarrier,surveyCarrier}=require('../sim/simulator');
 const {loadPageAdapters,WebPageCarrier}=require('./web-adapter');
 let pass=0,fail=0;const rows=[];
 // M10 round2: violations come ONLY from cores' independent invariant
@@ -19,6 +19,11 @@ function rig(carrier){
  const world=new World();core.attachWorld(world);core.attach(sim);
  const api={core,sim,world,get now(){return now;},
   send:(a,p={},ttl=1000,id)=>{const t0=process.hrtime.bigint();
+    // V0.4: rig 是本地手动操作者；Reset/切换/重连后旧租约失效，
+    // Enable 前显式重新申请（不自动恢复运动）。
+    if(a==='Enable'&&!core.lease&&!core.pendingHandover&&!core.estop&&!core.fault)
+      core.dispatchCommand(P.command('AcquireControl',
+        {ownerId:'local-manual',ttlMs:600000},now,1000));
     // Operator issuing Reset now binds to the current latch (R5);
     // explicit params (stale/expired crafted cases) are left untouched.
     if(a==='Reset'&&p.resetNonce===undefined)p={...core.resetParams(),...p};
@@ -137,6 +142,7 @@ for(let i=0;i<10;i++){const r=rig();
 // AC10 reconnect no auto resume x10 (+ motion refused until fresh telemetry)
 for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('Move',{throttle:0.8,steer:0});r.steps(5);
  r.core.onDisconnect();r.steps(20);r.core.onReconnect();
+ r.core.dispatchCommand(P.command('AcquireControl',{ownerId:'local-manual',ttlMs:600000},r.now,1000));
  const early=r.send('Move',{throttle:0.8,steer:0});
  r.steps(5);
  check('AC10','reconnect no auto motion #'+(i+1),!early.ok&&early.code===P.ERR.NO_TELEMETRY&&r.sim.cmd.throttle===0&&r.core.targetSpeed()===0);}
@@ -252,6 +258,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
  check('M03','fresh telemetry allows, stale (>500ms) refuses + watchdog stops',mv2.ok&&!mv3.ok&&core.cmd.throttle===0);}
 {const r=rig();r.send('Enable');r.core.onDisconnect();
  const fed=r.feed();r.core.onReconnect();const mv=r.send('Move',{throttle:0.5,steer:0});
+ r.core.dispatchCommand(P.command('AcquireControl',{ownerId:'local-manual',ttlMs:600000},r.now,1000));
  r.feed();const mv2=r.send('Move',{throttle:0.5,steer:0});
  check('M03','telemetry while disconnected rejected; reconnect rebuilds gate',!fed&&!mv.ok&&mv2.ok);}
 // ===== M04 session isolation =====
@@ -538,7 +545,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
    a==='Reset'?core.resetParams():{},now,1000,id));
  send('Enable','e1');send('Stop','a');send('Stop','b');
  const dup=send('Stop','a');
- const full=send('Stop','c');const cConsumed=core.seen.has('c');
+ const full=send('Stop','c');const cConsumed=core.seen.has('local-manual:c');
  let allFull=true;for(let i=0;i<5;i++)allFull=allFull&&send('Stop','x'+i).code===P.ERR.DEDUP_FULL;
  const dupAfter=send('Stop','a');
  const estop=send('EStop','estop1');
@@ -559,7 +566,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
  const full=c.dispatch(mk('Stop','c'));const reason=c.lastRejection.reason;
  const estop=c.dispatch(mk('EStop','estop1'));
  check('R3-DEDUP','page full cache: duplicate rejected, new rejected, EStop exempt',
-  !dup&&!full&&/缓存已满/.test(reason)&&estop&&c.state==='STOPPED'&&c.seen.size===3&&!c.seen.has('c'),
+  !dup&&!full&&/缓存已满/.test(reason)&&estop&&c.state==='STOPPED'&&c.seen.size===3&&!c.seen.has('local-manual:c'),
   reason,'page-extracted');}
 // R3-3 Node/Web consistency: same input sequence, same outcomes
 {const clock={now:0};
@@ -592,11 +599,15 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
  step('EStop',{},page.Intent.simple('EStop'));
  step('Enable',{},page.Intent.simple('Enable'));
  step('Reset',ncore.resetParams(),page.Intent.reset(pcore));
+ ncore.dispatchCommand(P.command('AcquireControl',{ownerId:'local-manual',ttlMs:600000},clock.now,1000));
+ pcore.dispatch(page.Intent.acquire('local-manual',600000));
  step('Enable',{},page.Intent.simple('Enable'));
  ncore.onDisconnect();pcore.onDisconnect();
  step('Move',{throttle:0.5,steer:0},page.Intent.move(0.5,0));
  ncore.onReconnect();pcore.onReconnect();
  step('Move',{throttle:0.5,steer:0},page.Intent.move(0.5,0));
+ ncore.dispatchCommand(P.command('AcquireControl',{ownerId:'local-manual',ttlMs:600000},clock.now,1000));
+ pcore.dispatch(page.Intent.acquire('local-manual',600000));
  nfeed();pfeed();step('Move',{throttle:0.5,steer:0},page.Intent.move(0.5,0));
  ncore.tick(clock.now);pcore.tick(clock.now);
  check('R3-CONSIST','same input sequence Node/page outcomes+state identical',
@@ -692,7 +703,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
  core.attachWorld(new World());core.attach(sim);core.onTelemetry(sim.telemetry());
  core.dispatchCommand(P.command('Enable',{},now,1000,'e1'));
  const stop=P.command('Stop',{},now,1000,'s1');
- core.dispatchCommand(stop);core.seen.delete('s1'); // simulate dedup bypass bug
+ core.dispatchCommand(stop);core.seen.delete('local-manual:s1'); // simulate dedup bypass bug
  core.dispatchCommand(stop);
  const n=core.checkInvariants(now);
  check('R3-INVARIANT','duplicate execution detected by monitor',
@@ -1459,6 +1470,343 @@ const r7Frozen=(ad)=>JSON.stringify(ad.armTarget)===JSON.stringify(ad.armActual)
   JSON.stringify(nodeVec)===JSON.stringify(expected)&&
   JSON.stringify(pageVec)===JSON.stringify(expected),
   'node='+JSON.stringify(nodeVec)+' page='+JSON.stringify(pageVec));}
+
+// ===== V0.4 控制权仲裁 + 第三种载体 AC01-AC32 =====
+const V4_SOURCES={'ai-a':'AI','ai-b':'AI','script-a':'Script','manual-a':'Manual'};
+function v4rig(carrier){
+ let now=0;const core=new ControlCore({now:()=>now,sources:V4_SOURCES});
+ allCores.push(core);
+ const sim=carrier||new SimCarrier('R-02');
+ core.attachWorld(new World());core.attach(sim);
+ const api={core,sim,get now(){return now;},
+  setNow:v=>{now=v;},advance:ms=>{now+=ms;},
+  feed:()=>core.onTelemetry(core.adapter.telemetry()),
+  cmd:(action,params={},lease=null,id,ttl=1000)=>{
+   const c=P.command(action,params,now,ttl,id);
+   if(lease)c.source={ownerId:lease.ownerId,leaseId:lease.leaseId,generation:lease.generation};
+   return core.dispatchCommand(c);},
+  src:(action,params,ownerId,id)=>{const c=P.command(action,params,now,1000,id);
+   c.source={ownerId};return core.dispatchCommand(c);},
+  acquire:(ownerId,ttlMs=10000,extra={})=>api.cmd('AcquireControl',{ownerId,ttlMs,...extra}),
+  releaseManual:()=>{const l=core.leaseSnapshot();
+   return l?api.cmd('ReleaseControl',{ownerId:l.ownerId,leaseId:l.leaseId,generation:l.generation}):null;},
+  step:(dt=0.05)=>{now+=dt*1000;sim.step(dt);core.tick(now);core.updateWorld(dt);api.feed();},
+  steps:n=>{for(let i=0;i<n;i++)api.step();}};
+ api.feed();return api;
+}
+// AC01 授予字段与代际递增
+{const r=v4rig();r.releaseManual();
+ const a=r.acquire('script-a',5000);const l1=a.lease;
+ r.cmd('ReleaseControl',{ownerId:l1.ownerId,leaseId:l1.leaseId,generation:l1.generation});
+ const b=r.acquire('ai-a',5000);const l2=b.lease;
+ check('V4-AC01','grant lease fields complete, generation increments',
+  a.ok&&l1.ownerId==='script-a'&&l1.sourceType==='Script'&&!!l1.leaseId&&
+  l1.carrierId==='R-02'&&l1.sessionId===r.core.sessionId&&
+  l1.expiresAt-l1.grantedAt===5000&&l2.generation===l1.generation+1,
+  JSON.stringify(l1));}
+// AC02 自声明/未知来源拒绝
+{const r=v4rig();r.releaseManual();
+ const self=r.acquire('script-a',5000,{sourceType:'Manual'});
+ const pri=r.acquire('script-a',5000,{priority:3});
+ const unk=r.acquire('nobody',5000);
+ check('V4-AC02','self-declared type/priority and unknown owner rejected',
+  !self.ok&&self.code===P.ERR.INVALID&&!pri.ok&&pri.code===P.ERR.INVALID&&
+  !unk.ok&&unk.code===P.ERR.UNKNOWN_SOURCE&&!r.core.lease);}
+// AC03 低优先级拒绝
+{const r=v4rig();r.releaseManual();const ai=r.acquire('ai-a').lease;
+ const low=r.acquire('script-a');
+ check('V4-AC03','lower priority acquire rejected, holder unchanged',
+  !low.ok&&low.code===P.ERR.PRIORITY&&r.core.lease.ownerId==='ai-a'&&
+  r.core.lease.leaseId===ai.leaseId);}
+// AC04 同级异源/两 AI 同时申请
+{const r=v4rig();r.releaseManual();
+ const first=r.acquire('ai-a');const second=r.acquire('ai-b');
+ check('V4-AC04','same-level second AI rejected, first keeps lease',
+  first.ok&&!second.ok&&second.code===P.ERR.PRIORITY&&r.core.lease.ownerId==='ai-a');}
+// AC05/06 同主重复申请与续租凭证
+{const r=v4rig();r.releaseManual();const l=r.acquire('ai-a',5000).lease;
+ const again=r.acquire('ai-a',5000);
+ const badId=r.cmd('RenewControl',{ownerId:'ai-a',leaseId:'x',generation:l.generation,ttlMs:9000});
+ const badGen=r.cmd('RenewControl',{ownerId:'ai-a',leaseId:l.leaseId,generation:l.generation+9,ttlMs:9000});
+ const badOwner=r.cmd('RenewControl',{ownerId:'ai-b',leaseId:l.leaseId,generation:l.generation,ttlMs:9000});
+ r.advance(1000);const ok=r.cmd('RenewControl',
+  {ownerId:'ai-a',leaseId:l.leaseId,generation:l.generation,ttlMs:9000});
+ check('V4-AC05','same owner re-acquire ALREADY_OWNER; matching renew extends',
+  !again.ok&&again.code===P.ERR.ALREADY_OWNER&&ok.ok&&ok.lease.expiresAt===r.now+9000);
+ check('V4-AC06','renew credential mismatch (id/gen/owner) LEASE_STALE',
+  [badId,badGen,badOwner].every(x=>!x.ok&&x.code===P.ERR.LEASE_STALE));}
+// AC07-09/24 抢占两阶段、旧 Move/Renew 延迟拒绝
+{const r=v4rig();r.releaseManual();const sc=r.acquire('script-a').lease;
+ r.cmd('Enable',{},sc);r.feed();r.cmd('Move',{throttle:0.8,steer:0},sc);r.steps(10);
+ const moving=Math.abs(r.sim.actualSpeed)>0.05;
+ const pre=r.acquire('ai-a');const pendingDuring=!!r.core.pendingHandover;
+ const cmdZero=r.core.cmd.throttle===0;
+ let guard=0;while(!r.core.lease&&guard++<100)r.step();
+ const granted=r.core.lease&&r.core.lease.ownerId==='ai-a';
+ const oldMove=r.cmd('Move',{throttle:0.8,steer:0},sc,'old-move-new-id');
+ const oldRenew=r.cmd('RenewControl',
+  {ownerId:sc.ownerId,leaseId:sc.leaseId,generation:sc.generation,ttlMs:9000});
+ check('V4-AC07','preempt stops old intent first, grants after standstill',
+  moving&&pre.ok&&pendingDuring&&cmdZero&&granted&&r.core.state==='READY',
+  'speed='+r.sim.actualSpeed);
+ check('V4-AC08','delayed old Move after preempt rejected, no resume',
+  !oldMove.ok&&oldMove.code===P.ERR.NOT_OWNER&&r.core.cmd.throttle===0);
+ check('V4-AC09','delayed old Renew after preempt rejected',
+  !oldRenew.ok&&oldRenew.code===P.ERR.LEASE_STALE&&r.core.lease.ownerId==='ai-a');
+ check('V4-AC24','old lease with fresh commandId still rejected',
+  !oldMove.ok&&oldMove.code===P.ERR.NOT_OWNER);}
+// AC10 释放停并回收不恢复
+{const r=v4rig();r.releaseManual();const l=r.acquire('ai-a').lease;
+ r.cmd('Enable',{},l);r.feed();r.cmd('Move',{throttle:0.8,steer:0},l);r.steps(5);
+ const rel=r.cmd('ReleaseControl',{ownerId:l.ownerId,leaseId:l.leaseId,generation:l.generation});
+ const after=r.cmd('Move',{throttle:0.8,steer:0},l);r.steps(10);
+ check('V4-AC10','release stops+revokes, old command rejected, no auto-resume',
+  rel.ok&&!r.core.lease&&r.core.cmd.throttle===0&&!after.ok&&after.code===P.ERR.NO_LEASE);}
+// AC11-13 到期边界/入口查/回收不自动授予
+{const r=v4rig();r.releaseManual();const l=r.acquire('ai-a',5000).lease;
+ r.cmd('Enable',{},l);
+ r.setNow(l.expiresAt-1);r.feed();
+ const before=r.cmd('Move',{throttle:0.5,steer:0},l);
+ r.setNow(l.expiresAt);
+ const at=r.cmd('Move',{throttle:0.5,steer:0},l); // 未 tick，入口查
+ const gone=!r.core.lease&&r.core.cmd.throttle===0;
+ const after=r.cmd('Move',{throttle:0.5,steer:0},l);
+ const re=r.acquire('ai-a',5000);
+ check('V4-AC11','expiry boundary: expiresAt-1 ok, expiresAt rejected',
+  before.ok&&!at.ok&&at.code===P.ERR.LEASE_EXPIRED);
+ check('V4-AC12','expired without tick rejected at entry and revoked',gone);
+ check('V4-AC13','after expiry no auto-grant; explicit re-acquire works',
+  !after.ok&&after.code===P.ERR.NO_LEASE&&re.ok&&r.core.lease.ownerId==='ai-a');}
+// AC14 交接超时 + 同 tick 超时优先
+{const r=v4rig();r.releaseManual();const sc=r.acquire('script-a').lease;
+ r.cmd('Enable',{},sc);r.feed();r.cmd('Move',{throttle:0.8,steer:0},sc);r.steps(10);
+ r.acquire('ai-a');const pend=!!r.core.pendingHandover;
+ r.advance(3001);r.core.tick(r.now); // 不 step 载体：速度未衰减，超时
+ const timedOut=!r.core.pendingHandover&&!r.core.lease;
+ const r2=v4rig();r2.releaseManual();const sc2=r2.acquire('script-a').lease;
+ r2.cmd('Enable',{},sc2);r2.feed();r2.cmd('Move',{throttle:0.8,steer:0},sc2);r2.steps(10);
+ r2.acquire('ai-a');const deadline=r2.core.pendingHandover.deadlineAt;
+ for(let i=0;i<200&&Math.abs(r2.sim.actualSpeed)>0.05;i++)r2.sim.step(0.05);
+ r2.setNow(deadline);r2.core.tick(r2.now); // 停稳与截止同刻
+ check('V4-AC14','handover timeout cancels; timeout wins same-tick standstill',
+  pend&&timedOut&&!r2.core.pendingHandover&&!r2.core.lease&&
+  Math.abs(r2.sim.actualSpeed)<=0.05);}
+// AC15 交接期 EStop 取消
+{const r=v4rig();r.releaseManual();const sc=r.acquire('script-a').lease;
+ r.cmd('Enable',{},sc);r.feed();r.cmd('Move',{throttle:0.8,steer:0},sc);r.steps(10);
+ r.acquire('ai-a');const pend=!!r.core.pendingHandover;
+ const es=r.src('EStop',{},'script-a');
+ check('V4-AC15','EStop during handover cancels pending and latches',
+  pend&&es.ok&&r.core.state==='STOPPED'&&!r.core.pendingHandover&&!r.core.lease);}
+// AC16 交接期 FAULT 取消
+{const r=v4rig();r.releaseManual();const sc=r.acquire('script-a').lease;
+ r.cmd('Enable',{},sc);r.feed();r.cmd('Move',{throttle:0.8,steer:0},sc);r.steps(10);
+ r.acquire('ai-a');const pend=!!r.core.pendingHandover;
+ const f=r.core.injectFault('E9','test');
+ check('V4-AC16','FAULT during handover cancels pending',
+  pend&&f.ok&&r.core.state==='FAULT'&&!r.core.pendingHandover&&!r.core.lease);}
+// AC17 交接期断线取消、重连不授予
+{const r=v4rig();r.releaseManual();const sc=r.acquire('script-a').lease;
+ r.cmd('Enable',{},sc);r.feed();r.cmd('Move',{throttle:0.8,steer:0},sc);r.steps(10);
+ r.acquire('ai-a');const pend=!!r.core.pendingHandover;
+ r.core.onDisconnect();const cancelled=!r.core.pendingHandover;
+ r.core.onReconnect();r.feed();
+ const mv=r.cmd('Move',{throttle:0.5,steer:0},sc);
+ check('V4-AC17','disconnect cancels handover; reconnect grants nothing',
+  pend&&cancelled&&!r.core.lease&&!mv.ok);}
+// AC18 交接期切换取消、旧租约失效
+{const r=v4rig();r.releaseManual();const sc=r.acquire('script-a').lease;
+ r.cmd('Enable',{},sc);r.feed();r.cmd('Move',{throttle:0.8,steer:0},sc);r.steps(10);
+ r.acquire('ai-a');const pend=!!r.core.pendingHandover;
+ r.core.switchTo(surveyCarrier());const cancelled=!r.core.pendingHandover;
+ r.steps(40);const sw=r.core.switchTo(surveyCarrier());
+ const mv=r.cmd('Move',{throttle:0.5,steer:0},sc);
+ check('V4-AC18','carrier switch cancels handover; old lease invalid',
+  pend&&cancelled&&sw.ok&&!r.core.lease&&!mv.ok,
+  'sw='+JSON.stringify(sw));}
+// AC19-21 EStop 任意来源/后不恢复/Reset 不授权
+{const r=v4rig();const manual=r.core.leaseSnapshot();
+ r.cmd('Enable',{},manual);r.feed();r.cmd('Move',{throttle:0.8,steer:0},manual);r.steps(5);
+ const es=r.src('EStop',{},'script-a');const stateAfterEs=r.core.state;r.steps(20);
+ const renew=r.cmd('RenewControl',
+  {ownerId:manual.ownerId,leaseId:manual.leaseId,generation:manual.generation,ttlMs:9000});
+ const mv=r.cmd('Move',{throttle:0.8,steer:0},manual);
+ const reset=r.cmd('Reset',r.core.resetParams());
+ const leaseAfterReset=r.core.lease;
+ const replay=r.cmd('Move',{throttle:0.8,steer:0},manual);
+ const re=r.acquire('manual-a');
+ check('V4-AC19','EStop from low-priority source not arbitrated',
+  es.ok&&stateAfterEs==='STOPPED');
+ check('V4-AC20','after EStop renew/old Move rejected, no motion resume',
+  !renew.ok&&!mv.ok&&r.core.cmd.throttle===0);
+ check('V4-AC21','Reset grants nothing; old credential replay rejected',
+  reset.ok&&!leaseAfterReset&&!replay.ok&&replay.code===P.ERR.NO_LEASE&&re.ok);}
+// AC22 重连/切换旧租约失效
+{const r=v4rig();r.releaseManual();const l=r.acquire('ai-a').lease;
+ r.cmd('Enable',{},l);r.core.onDisconnect();r.core.onReconnect();r.feed();
+ const mv1=r.cmd('Move',{throttle:0.5,steer:0},l);
+ const l2=r.acquire('ai-a').lease;
+ const sw=r.core.switchTo(surveyCarrier());r.feed();
+ const mv2=r.cmd('Move',{throttle:0.5,steer:0},l2);
+ check('V4-AC22','reconnect and carrier switch invalidate old lease',
+  !mv1.ok&&sw.ok&&!mv2.ok&&!r.core.lease);}
+// AC23 相同 commandId 不同来源不混淆
+{const r=v4rig();r.releaseManual();const sc=r.acquire('script-a').lease;
+ r.cmd('Enable',{},sc);r.feed();
+ const m1=r.cmd('Move',{throttle:0.5,steer:0},sc,'same-id');r.steps(20);
+ const pre=r.acquire('manual-a');const ml=r.core.leaseSnapshot();
+ r.feed();const m2=ml?r.cmd('Move',{throttle:0.5,steer:0},ml,'same-id'):null;
+ check('V4-AC23','same commandId across sources not confused',
+  m1.ok&&pre.ok&&!!ml&&ml.ownerId==='manual-a'&&m2.ok,
+  JSON.stringify({pre,m2}));}
+// AC25 新租约不继承旧目标
+{const r=v4rig();r.releaseManual();const sc=r.acquire('script-a').lease;
+ r.cmd('Enable',{},sc);r.feed();
+ r.cmd('SetArmTarget',{target:{reach:2.3,height:0.45,lateral:0}},sc);r.steps(3);
+ const armAt={...r.sim.armActual};
+ const pre=r.acquire('manual-a');
+ const frozen=JSON.stringify(r.sim.armTarget)===JSON.stringify(armAt)&&
+  r.core.cmd.throttle===0&&!r.core.armPending();
+ check('V4-AC25','new lease inherits no old arm/chassis target',
+  pre.ok&&frozen&&r.core.lease.ownerId==='manual-a');}
+// AC26 时钟回拨
+{const r=v4rig();r.releaseManual();const l=r.acquire('ai-a',5000).lease;
+ r.cmd('Enable',{},l);r.advance(4000);
+ const rem1=r.core.leaseSnapshot().remainingMs;
+ r.setNow(r.now-3000);
+ const rem2=r.core.leaseSnapshot().remainingMs;
+ r.setNow(l.expiresAt+100);r.feed();
+ const mv=r.cmd('Move',{throttle:0.5,steer:0},l);
+ r.setNow(l.grantedAt+100);
+ const mv2=r.cmd('Move',{throttle:0.5,steer:0},l);
+ check('V4-AC26','clock rollback neither extends nor revives lease',
+  rem1===1000&&rem2===1000&&!mv.ok&&!mv2.ok&&!r.core.lease,
+  'rem='+rem1+'/'+rem2);}
+// AC27-30 第三种载体
+{const r3=surveyCarrier();const cap=r3.capabilities;
+ check('V4-AC27','R-03 heterogeneous capability declaration',
+  cap.arm===false&&cap.gripper===false&&cap.maxSpeed===2.2&&
+  JSON.stringify(cap.poses)==='["park","scan"]'&&cap.workspace===null&&
+  r3.armActual===undefined&&r3.gripper===undefined);
+ const r=v4rig();const sw=r.core.switchTo(r3);
+ const l=r.acquire('manual-a').lease;r.cmd('Enable',{},l);r.feed();
+ const arm=r.cmd('SetArmTarget',{target:{reach:2,height:1,lateral:0}},l);
+ const grip=r.cmd('Gripper',{action:'close'},l);
+ check('V4-AC28','no-arm SetArmTarget/Gripper UNSUPPORTED',
+  sw.ok&&!arm.ok&&arm.code===P.ERR.UNSUPPORTED&&!grip.ok&&grip.code===P.ERR.UNSUPPORTED);
+ r.feed();r.cmd('Move',{throttle:0.8,steer:0},l);
+ for(let i=0;i<10;i++){r.advance(50);r3.step(0.05);r.core.tick(r.now);r.feed();}
+ const stop=r.cmd('Stop',{},l);
+ for(let i=0;i<60;i++){r.advance(50);r3.step(0.05);r.core.tick(r.now);r.feed();}
+ const rec=r.core.stopRecord;
+ check('V4-AC29','no-gripper carrier Stop feedback confirms via nonce+chassis',
+  stop.ok&&rec&&rec.feedbackConfirmedAt!==null&&rec.hasArm===false,
+  JSON.stringify(rec&&{fb:rec.feedbackConfirmedAt,hasArm:rec.hasArm}));
+ const scan=r.cmd('SetArmPose',{pose:'scan'},l);r.feed();
+ const grab=r.cmd('SetArmPose',{pose:'grab'},l);
+ const coreSrc2=fs.readFileSync(path.join(__dirname,'../core/control-core.js'),'utf8');
+ check('V4-AC30','supported pose ok, unsupported pose UNSUPPORTED, no carrierId special-case',
+  scan.ok&&r3.pose==='scan'&&!grab.ok&&grab.code===P.ERR.UNSUPPORTED&&
+  !/R-03/.test(coreSrc2));}
+// AC31 Node/HTML 差分（独立实例，明确预期）
+{const clock={now:0};
+ const ncore=new ControlCore({now:()=>clock.now,sources:V4_SOURCES});allCores.push(ncore);
+ const nsim=new SimCarrier('R-02');ncore.attachWorld(new World());ncore.attach(nsim);
+ const page=loadPageAdapters(clock);const pcore=new page.ControlCore(()=>{});
+ pageCores.push(pcore);Object.assign(pcore.sources,V4_SOURCES);
+ const pad=new page.SixWheelArmAdapter();
+ pcore.attachWorld(new page.ManipulationWorld());pcore.attach(pad);
+ const nfeed=()=>ncore.onTelemetry(nsim.telemetry());
+ const pfeed=()=>pcore.feedTelemetry();nfeed();pfeed();
+ const nOut=[],pOut=[];let seq=0;
+ const nCmd=(action,params,lease)=>{const c=P.command(action,params,clock.now,1000,'v4-'+(++seq));
+  if(lease)c.source={ownerId:lease.ownerId,leaseId:lease.leaseId,generation:lease.generation};
+  const r=ncore.dispatchCommand(c);nOut.push([r.ok,r.code]);return r;};
+ const pCmd=(intent,lease)=>{intent.id='v4-'+seq;intent.issuedAt=clock.now;intent.expiry=clock.now+1000;
+  if(lease)page.Intent.withSource(intent,lease);
+  const ok=pcore.dispatch(intent);
+  pOut.push([ok,ok?0:(pcore.lastRejection.code||-1)]);return ok;};
+ // 释放本地手动 -> Script 申请 -> Enable/Move -> AI 抢占 -> 旧 Move 拒
+ // -> AI Stop -> Script EStop -> Reset -> 旧 AI Move 拒
+ const nl0=ncore.leaseSnapshot(),pl0=pcore.leaseSnapshot();
+ nCmd('ReleaseControl',{ownerId:nl0.ownerId,leaseId:nl0.leaseId,generation:nl0.generation});
+ pCmd(page.Intent.release(pl0));
+ const nSc=nCmd('AcquireControl',{ownerId:'script-a',ttlMs:10000}).lease;
+ pCmd(page.Intent.acquire('script-a',10000));const pSc=pcore.leaseSnapshot();
+ nfeed();pfeed();
+ nCmd('Enable',{},nSc);pCmd(page.Intent.simple('Enable'),pSc);
+ nfeed();pfeed();
+ nCmd('Move',{throttle:0.5,steer:0},nSc);pCmd(page.Intent.move(0.5,0),pSc);
+ const nAi=nCmd('AcquireControl',{ownerId:'ai-a',ttlMs:10000}).lease;
+ pCmd(page.Intent.acquire('ai-a',10000));const pAi=pcore.leaseSnapshot();
+ nCmd('Move',{throttle:0.5,steer:0},nSc);pCmd(page.Intent.move(0.5,0),pSc);
+ nfeed();pfeed();
+ nCmd('Stop',{},nAi);pCmd(page.Intent.simple('Stop'),pAi);
+ const nEs=P.command('EStop',{},clock.now,1000,'v4-estop');nEs.source={ownerId:'script-a'};
+ const nEsR=ncore.dispatchCommand(nEs);nOut.push([nEsR.ok,nEsR.code]);
+ const pEs=page.Intent.simple('EStop');pEs.id='v4-estop';pEs.source={ownerId:'script-a'};
+ const pEsOk=pcore.dispatch(pEs);pOut.push([pEsOk,pEsOk?0:(pcore.lastRejection.code||-1)]);
+ for(let i=0;i<40;i++){clock.now+=50;nsim.step(0.05);pad.step(0.05,[]);nfeed();pfeed();}
+ nCmd('Reset',ncore.resetParams());pCmd(page.Intent.reset(pcore));
+ nCmd('Move',{throttle:0.5,steer:0},nAi);pCmd(page.Intent.move(0.5,0),pAi);
+ const expected=[[true,0],[true,0],[true,0],[true,0],[true,0],
+  [false,1015],[true,0],[true,0],[true,0],[false,1014]];
+ check('V4-AC31','Node/HTML arbitration differential matches explicit expected',
+  JSON.stringify(nOut)===JSON.stringify(expected)&&
+  JSON.stringify(pOut)===JSON.stringify(expected)&&
+  ncore.state===pcore.state,
+  'node='+JSON.stringify(nOut)+' page='+JSON.stringify(pOut));}
+// AC32 事件有界 + 页面显示 + 人工待验标注
+{const r=v4rig();r.releaseManual();
+ for(let i=0;i<80;i++){const l=r.acquire('ai-a',5000).lease;
+  r.cmd('ReleaseControl',{ownerId:l.ownerId,leaseId:l.leaseId,generation:l.generation});}
+ const html=fs.readFileSync(path.join(__dirname,'../index.html'),'utf8');
+ check('V4-AC32','arbitration events bounded <=64; page shows holder+remaining; MANUAL PENDING',
+  r.core.arbitrationEvents.length<=64&&html.includes('id="stLease"')&&
+  html.includes('leaseSnapshot()'));}
+
+
+// V4 对抗自查：入口授予、交接期新主指令、非主 Stop、页面 R-03
+{const r=v4rig();r.releaseManual();const sc=r.acquire('script-a').lease;
+ r.cmd('Enable',{},sc);r.feed();r.cmd('Move',{throttle:0.8,steer:0},sc);r.steps(10);
+ r.acquire('ai-a');
+ const pendMove=r.cmd('Move',{throttle:0.5,steer:0},
+  {ownerId:'ai-a',leaseId:'pending',generation:99});
+ const pendAcquire=r.acquire('manual-a');
+ for(let i=0;i<200&&Math.abs(r.sim.actualSpeed)>0.05;i++)r.sim.step(0.05);
+ const oldEntry=r.cmd('Move',{throttle:0.8,steer:0},sc); // 入口推进授予
+ check('V4-EXTRA','pending: new-owner Move + higher acquire rejected; entry grants then old rejected',
+  !pendMove.ok&&pendMove.code===P.ERR.HANDOVER_PENDING&&
+  !pendAcquire.ok&&pendAcquire.code===P.ERR.HANDOVER_PENDING&&
+  r.core.lease&&r.core.lease.ownerId==='ai-a'&&!oldEntry.ok&&oldEntry.code===P.ERR.NOT_OWNER);}
+{const r=v4rig();r.releaseManual();const l=r.acquire('ai-a',5000).lease;
+ r.cmd('Enable',{},l);r.feed();
+ const stopNon=r.src('Stop',{},'script-a');
+ const disNon=r.src('Disable',{},'script-a');
+ r.setNow(l.expiresAt-1);
+ const renewEdge=r.cmd('RenewControl',
+  {ownerId:l.ownerId,leaseId:l.leaseId,generation:l.generation,ttlMs:5000});
+ check('V4-EXTRA','non-owner Stop/Disable rejected; renew at expiresAt-1 ok',
+  !stopNon.ok&&stopNon.code===P.ERR.NOT_OWNER&&!disNon.ok&&renewEdge.ok);}
+{const clock={now:0};const page=loadPageAdapters(clock);
+ const c=new page.ControlCore(()=>{});pageCores.push(c);
+ const b=new page.SixWheelArmAdapter(),r3=new page.SurveyAdapter();
+ c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ const sw=c.switchTo(r3);c.feedTelemetry();
+ const acq=c.dispatch(page.Intent.acquire('local-manual',600000));
+ const l=c.leaseSnapshot();
+ const en=c.dispatch(page.Intent.withSource(page.Intent.simple('Enable'),l));
+ c.feedTelemetry();
+ const scan=c.dispatch(page.Intent.withSource(page.Intent.armPose('scan'),l));
+ const grab=c.dispatch(page.Intent.withSource(page.Intent.armPose('grab'),l));
+ const grabCode=c.lastRejection.code;
+ const arm=c.dispatch(page.Intent.withSource(
+  page.Intent.armTarget({reach:2,height:1,lateral:0}),l));
+ const armCode=c.lastRejection.code;
+ check('V4-EXTRA','page R-03: switch+acquire+scan ok, grab/arm UNSUPPORTED code',
+  sw&&acq&&en&&scan&&r3.pose==='scan'&&!grab&&grabCode===1003&&!arm&&armCode===1003,
+  'grabCode='+grabCode+' armCode='+armCode,'page-extracted');}
+
 
 // ===== M10 metrics integrity =====
 const invariantViolations=allCores.concat(pageCores).reduce((a,c)=>a+c.violations,0);

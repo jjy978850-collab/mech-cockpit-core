@@ -16,7 +16,7 @@ function loadPageAdapters(clock){
  const src=html.slice(start,end);
  const sandbox={performance:{now:()=>clock.now},console};
  vm.createContext(sandbox);
- vm.runInContext(src+'\n;this.__exports={Intent,ManipulationWorld,ControlCore,WheeledAdapter,SixWheelArmAdapter,ARM_POSES};',sandbox);
+ vm.runInContext(src+'\n;this.__exports={Intent,ManipulationWorld,ControlCore,WheeledAdapter,SixWheelArmAdapter,SurveyAdapter,ARM_POSES};',sandbox);
  return sandbox.__exports;
 }
 // Protocol wrapper around the page adapter for the canonical core.

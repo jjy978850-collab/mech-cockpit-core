@@ -1,4 +1,26 @@
 'use strict';
+// ===== 标准功能标注（control-core.js：裁决层）=====
+// 对外标准方法（下划线开头的是内部实现，外面不要直接调）：
+//   接入交接：attach(载体) 首次接入 / switchTo(载体) 换载体 /
+//             attachWorld(world) 挂世界
+//   发指令：  dispatchCommand(cmd) 正式入口 / dispatch(intent) 简易入口
+//   喂反馈：  onTelemetry(t) 遥测入口 / tick(now) 每帧看门狗 /
+//             updateWorld(dt) 更新世界
+//   链路：    onDisconnect() 断连自动停 / onReconnect() 重连不自动恢复 /
+//             inputLost() 输入丢失自动停
+//   查状态：  canOperate() 能否动 / telemetryFresh() 遥测是否新鲜 /
+//             targetSpeed() 目标速度 / telemetry() 遥测汇总 /
+//             checkInvariants() 不变量自检 /
+//             armPending()、gripperPending() 执行器是否还在动 /
+//             gripperWorld() 夹爪位置 / cubeDistance() 到方块距离
+//   复位冻结：makeResetCommand() 造合法解锁指令 / resetTask() 重置任务 /
+//             freezeActuators() 冻结全部执行器
+//   测试用：  injectFault(code, label) 注入故障
+// 裁决顺序：dispatchCommand 先裁决指令能不能进（校验/过期/去重/断连，
+//   急停走安全通道），_dispatch 再按状态机与载体能力裁决能不能执行。
+// 载体适配器标准接口：id、capabilities，以及 safeInitialize()、
+//   apply(cmd)、telemetry()、clearFault()、setFault()、
+//   resetManipulation()、freezeActuators()。
 // Pure JS control core: no DOM/Three/WebXR. Adapter interface:
 // {id,capabilities:{maxSpeed,arm,armRate,poses,workspace,actuator,label},apply(cmd),telemetry(),safeInitialize(),setFault(),clearFault(),resetManipulation(),freezeActuators?(),x,z,heading,armActual,armTarget,gripper,gripperTarget,holding,halted,fault,sessionId,nowFn}
 // Safety semantics (M01-M07 fixes):
@@ -70,9 +92,145 @@ class ControlCore{
   this.executedIds=new Map(); // id -> {count,action,retainUntil} (invariant monitor)
   this._invariantActive=new Set();this.lastInvariantBreaches=[];this.invariantBreachLog=[];
   this.lastTelemetrySampleAgeMs=null;
-  this._initialized=false;this.resetTask();}
+  this._initialized=false;
+  // V0.4 控制权仲裁（学习标注）：来源类型由宿主注册表绑定，
+  // 优先级固定 Manual3>AI2>Script1，指令自声明不采信。
+  this.sources=Object.assign({'local-manual':'Manual','ai-1':'AI','script-1':'Script'},opts.sources||{});
+  this.lease=null;this.pendingHandover=null;this.leaseGeneration=0;
+  this.arbitrationEvents=[];this._arbClockHigh=-Infinity;
+  this.handoverTimeoutMs=opts.handoverTimeoutMs??3000;
+  this.manualLeaseTtlMs=opts.manualLeaseTtlMs??600000;
+  this.resetTask();}
  resetTask(){this.task={complete:false,startedAt:0,finishedMs:0,graspAttempts:0,emptyGrasps:0,farRejects:0,releases:0,forcedResets:0,lastPlacement:null};}
  attachWorld(w){this.world=w;}
+ // ===== V0.4 控制权仲裁 =====
+ // 仲裁时钟高水位：回拨不延长租期、已到期不复活。
+ _arbNow(now=this.now()){if(now>this._arbClockHigh)this._arbClockHigh=now;return this._arbClockHigh;}
+ _priorityOf(ownerId){const t=this.sources[ownerId];
+  return t==='Manual'?3:t==='AI'?2:t==='Script'?1:0;}
+ _arbEvent(type,f={}){this.arbitrationEvents.push({type,at:this._arbNow(),...f});
+  while(this.arbitrationEvents.length>64)this.arbitrationEvents.shift();}
+ leaseSnapshot(now=this.now()){if(!this.lease)return null;const eff=this._arbNow(now);
+  return{...this.lease,priority:this._priorityOf(this.lease.ownerId),
+   remainingMs:Math.max(0,this.lease.expiresAt-eff)};}
+ _grantLease(ownerId,ttlMs,now,reason){
+  // 新租约不继承旧目标：授予时归零底盘、冻结执行器于实际。
+  this.freezeActuators();this.cmd={throttle:0,steer:0};
+  if(this.adapter)this.adapter.apply(this.cmd);
+  const gen=++this.leaseGeneration;
+  this.lease={ownerId,sourceType:this.sources[ownerId],
+   leaseId:'lease-'+gen+'-'+(globalThis.crypto&&crypto.randomUUID?crypto.randomUUID()
+    :Math.random().toString(36).slice(2)+Date.now().toString(36)),
+   generation:gen,carrierId:this.adapter?this.adapter.id:null,
+   sessionId:this.sessionId,grantedAt:now,expiresAt:now+ttlMs};
+  this._arbEvent('granted',{ownerId,sourceType:this.lease.sourceType,
+   leaseId:this.lease.leaseId,generation:gen,reason});
+  return this.leaseSnapshot(now);}
+ _revokeLease(reason,now,stop=true){
+  if(!this.lease)return false;const old=this.lease;this.lease=null;
+  this._arbEvent('revoked',{ownerId:old.ownerId,leaseId:old.leaseId,
+   generation:old.generation,reason});
+  if(stop){this._stopAll(reason);if(this.state==='ACTIVE')this.state='READY';}
+  return true;}
+ _cancelPending(reason,now){
+  if(!this.pendingHandover)return false;const p=this.pendingHandover;
+  this.pendingHandover=null;
+  this._arbEvent('handover-cancelled',{ownerId:p.ownerId,reason});
+  return true;}
+ // 入口与 tick 都推进：到期回收、交接超时/停稳授予。边界确定：
+ // 有效区间 [grantedAt,expiresAt)；交接截止与停稳同刻超时优先。
+ _advanceArbitration(nowRaw=this.now()){
+  const now=this._arbNow(nowRaw);
+  if(this.lease&&now>=this.lease.expiresAt)
+   this._revokeLease('lease-expired',now,true);
+  if(this.pendingHandover){
+   const p=this.pendingHandover;
+   if(now>=p.deadlineAt)this._cancelPending('handover-timeout',now);
+   else if(this.adapter&&Math.abs(this._adapterSpeed())<=STOPPED_EPS&&!this.armPending()){
+    this.pendingHandover=null;
+    this._grantLease(p.ownerId,p.ttlMs,now,'preempt-handover');
+    if(this.state==='ACTIVE')this.state='READY';}}
+  return now;}
+ _selfDeclaredMismatch(ownerId,claim){
+  if(!claim)return false;const t=this.sources[ownerId];if(!t)return false;
+  if(claim.sourceType!==undefined&&claim.sourceType!==t)return true;
+  if(claim.priority!==undefined&&claim.priority!==this._priorityOf(ownerId))return true;
+  return false;}
+ _acquire(p,cmd,now){
+  const ownerId=p.ownerId;
+  if(!this.sources[ownerId])
+   return this.reject(cmd,ERR.UNKNOWN_SOURCE,'unknown source '+ownerId);
+  if(this._selfDeclaredMismatch(ownerId,p)||this._selfDeclaredMismatch(ownerId,cmd.source))
+   return this.reject(cmd,ERR.INVALID,'self-declared sourceType/priority not trusted');
+  if(!this.adapter)return this.reject(cmd,ERR.ILLEGAL_STATE,'no carrier attached');
+  if(!this.connected)return this.reject(cmd,ERR.DISCONNECTED,'disconnected');
+  if(this.estop||this.fault||this.state==='STOPPED'||this.state==='FAULT')
+   return this.reject(cmd,ERR.LATCHED,'latched, no control grant');
+  const ttl=p.ttlMs??10000;
+  if(this.pendingHandover)
+   return this.reject(cmd,ERR.HANDOVER_PENDING,'handover pending to '+this.pendingHandover.ownerId);
+  if(!this.lease){const lease=this._grantLease(ownerId,ttl,now,'acquire');
+   return{...this.ok(cmd,'control granted '+ownerId),lease};}
+  if(this.lease.ownerId===ownerId)
+   return this.reject(cmd,ERR.ALREADY_OWNER,'already owner, use RenewControl');
+  if(this._priorityOf(ownerId)<=this._priorityOf(this.lease.ownerId)){
+   this._arbEvent('acquire-rejected',{ownerId,code:ERR.PRIORITY,
+    holder:this.lease.ownerId});
+   return this.reject(cmd,ERR.PRIORITY,
+    this.sources[ownerId]+' cannot preempt '+this.lease.sourceType+' '+this.lease.ownerId);}
+  // 两阶段抢占：先撤销旧租约并停旧意图，再登记待授予；停稳才授予。
+  const from=this.lease.ownerId;this.lease=null;
+  this._arbEvent('preempt-start',{ownerId,fromOwnerId:from});
+  this._stopAll('preempt');if(this.state==='ACTIVE')this.state='READY';
+  this.pendingHandover={ownerId,sourceType:this.sources[ownerId],ttlMs:ttl,
+   requestedAt:now,deadlineAt:now+this.handoverTimeoutMs,
+   carrierId:this.adapter.id,sessionId:this.sessionId,fromOwnerId:from};
+  this._advanceArbitration(now);
+  if(this.lease&&this.lease.ownerId===ownerId)
+   return{...this.ok(cmd,'control preempted from '+from),lease:this.leaseSnapshot(now)};
+  return{...this.ok(cmd,'handover pending: old intent stopped, awaiting standstill'),
+   pending:{...this.pendingHandover}};}
+ _renew(p,cmd,now){
+  if(!this.sources[p.ownerId])
+   return this.reject(cmd,ERR.UNKNOWN_SOURCE,'unknown source '+p.ownerId);
+  if(!this.lease)return this.reject(cmd,ERR.NO_LEASE,'no lease to renew');
+  const l=this.lease;
+  if(l.ownerId!==p.ownerId||l.leaseId!==p.leaseId||l.generation!==p.generation)
+   return this.reject(cmd,ERR.LEASE_STALE,'renew credential mismatch (old lease/generation)');
+  l.expiresAt=now+(p.ttlMs??10000);
+  this._arbEvent('renewed',{ownerId:p.ownerId,leaseId:l.leaseId,generation:l.generation});
+  return{...this.ok(cmd,'lease renewed'),lease:this.leaseSnapshot(now)};}
+ _release(p,cmd,now){
+  if(!this.sources[p.ownerId])
+   return this.reject(cmd,ERR.UNKNOWN_SOURCE,'unknown source '+p.ownerId);
+  if(!this.lease)return this.reject(cmd,ERR.NO_LEASE,'no lease to release');
+  const l=this.lease;
+  if(l.ownerId!==p.ownerId||l.leaseId!==p.leaseId||l.generation!==p.generation)
+   return this.reject(cmd,ERR.LEASE_STALE,'release credential mismatch (old lease/generation)');
+  this._revokeLease('lease-release',now,true);
+  return this.ok(cmd,'control released, carrier stopped, no auto-resume');}
+ // 普通指令租约门：每次入口查。EStop/Reset/仲裁动作豁免；
+ // 锁存时豁免（由状态机以 LATCHED 拒绝，无运动可能）。
+ _leaseGate(cmd,now){
+  if(['EStop','Reset','AcquireControl','RenewControl','ReleaseControl'].includes(cmd.action))return null;
+  if(this.estop||this.fault)return null;
+  const ownerId=cmd.source?cmd.source.ownerId:'local-manual';
+  if(cmd.source&&!this.sources[ownerId])
+   return this.reject(cmd,ERR.UNKNOWN_SOURCE,'unknown source '+ownerId);
+  if(this._selfDeclaredMismatch(ownerId,cmd.source))
+   return this.reject(cmd,ERR.INVALID,'self-declared sourceType/priority not trusted');
+  if(this.pendingHandover)
+   return this.reject(cmd,ERR.HANDOVER_PENDING,'handover pending, no owner yet');
+  if(!this.lease)return this.reject(cmd,ERR.NO_LEASE,'no control lease, acquire first');
+  if(this.lease.ownerId!==ownerId)
+   return this.reject(cmd,ERR.NOT_OWNER,'control held by '+this.lease.ownerId);
+  if(cmd.source&&(cmd.source.leaseId!==this.lease.leaseId||
+     cmd.source.generation!==this.lease.generation))
+   return this.reject(cmd,ERR.LEASE_STALE,'stale lease credential (old lease/generation)');
+  if(this.lease.carrierId!==(this.adapter&&this.adapter.id)||
+     this.lease.sessionId!==this.sessionId)
+   return this.reject(cmd,ERR.LEASE_STALE,'lease bound to old carrier/session');
+  return null;}
  // R5: every NEW latch engagement mints a new generation + nonce,
  // invalidating any Reset issued for a previous latch.
  _mintLatch(){this.latchGeneration++;
@@ -102,6 +260,8 @@ class ControlCore{
   else if(this.fault){this.state='FAULT';if(!this.resetNonce)this._mintLatch();}
   else if(a.fault){this.fault=fault(a.fault,'carrier fault');this.state='FAULT';this._mintLatch();}
   else this.state='OFFLINE';
+  // 本地手动通道初始租约（页面操作者）；锁存时不授予。
+  if(this.state==='OFFLINE')this._grantLease('local-manual',this.manualLeaseTtlMs,this._arbNow(),'attach');
   return this.ok(cmd,'attached '+a.id+' state='+this.state);}
  canOperate(){return this.state==='READY'||this.state==='ACTIVE';}
  targetSpeed(){return this.canOperate()?this.cmd.throttle*(this.adapter?this.adapter.capabilities.maxSpeed:0):0;}
@@ -283,39 +443,72 @@ class ControlCore{
   for(const[id,until]of this.estopSeen)if(until<now)this.estopSeen.delete(id);
   for(const[id,e]of this.executedIds)if(e.retainUntil<now)this.executedIds.delete(id);}
  dispatchCommand(cmd){
-  const now=this.now();
-  const v=validateCommand(cmd,now);
+  const nowRaw=this.now();
+  const v=validateCommand(cmd,nowRaw);
   if(!v.ok)return this.reject(isObjCmd(cmd)?cmd:{},v.code,v.reason);
+  // V0.4 入口先推进仲裁（到期回收/交接授予或超时），不只靠 tick。
+  // 到期边界：凭证匹配的续租/指令在 expiresAt 时刻报 LEASE_EXPIRED。
+  const effNow=this._arbNow(nowRaw);
+  const leaseBefore=this.lease;
+  const expiredMatch=!!(leaseBefore&&effNow>=leaseBefore.expiresAt);
+  const now=this._advanceArbitration(nowRaw);
   this._pruneSeen(now);
+  const ownerId=cmd.source?cmd.source.ownerId:
+   (['AcquireControl','RenewControl','ReleaseControl'].includes(cmd.action)
+    ?cmd.params.ownerId:'local-manual');
   const retainUntil=Math.max(cmd.expiry,now)+this.seenRetentionMs;
+  // 仲裁动作：去重按来源隔离，失败不消费 id（可重试）。
+  if(['AcquireControl','RenewControl','ReleaseControl'].includes(cmd.action)){
+   if(nowRaw>cmd.expiry)return this.reject(cmd,ERR.EXPIRED,'expired arbitration command');
+   const key=ownerId+':'+cmd.id;
+   if(this.seen.has(key))return this.reject(cmd,ERR.DUPLICATE,'duplicate command id for source');
+   let res;
+   if(cmd.action==='AcquireControl')res=this._acquire(cmd.params,cmd,now);
+   else if(cmd.action==='RenewControl'){
+    if(expiredMatch&&leaseBefore.ownerId===cmd.params.ownerId&&
+       leaseBefore.leaseId===cmd.params.leaseId&&leaseBefore.generation===cmd.params.generation)
+     res=this.reject(cmd,ERR.LEASE_EXPIRED,'lease expired at boundary, renew refused');
+    else res=this._renew(cmd.params,cmd,now);}
+   else res=this._release(cmd.params,cmd,now);
+   if(res.ok){this.seen.set(key,retainUntil);
+    const ekey=ownerId+':'+cmd.action+':'+cmd.id;
+    const e=this.executedIds.get(ekey);
+    if(e)e.count++;else this.executedIds.set(ekey,{count:1,action:cmd.action,retainUntil});}
+   return res;
+  }
   if(cmd.action==='EStop'){
-   const skey=cmd.action+':'+cmd.id;
+   // 安全通道不受仲裁：任意来源（含低优先级）可急停。
+   const skey=ownerId+':EStop:'+cmd.id;
    if(this.estopSeen.has(skey))
     return this.reject(cmd,ERR.DUPLICATE,'safety replay: id already presented in retention period');
    while(this.estopSeen.size>=this.estopSeenCapacity)
     this.estopSeen.delete(this.estopSeen.keys().next().value);
    this.estopSeen.set(skey,retainUntil);
   }else if(cmd.action==='Reset'){
-   if(now>cmd.expiry)return this.reject(cmd,ERR.EXPIRED,'expired Reset, latch kept, id not consumed');
-   if(this.estopSeen.has('Reset:'+cmd.id))
+   if(nowRaw>cmd.expiry)return this.reject(cmd,ERR.EXPIRED,'expired Reset, latch kept, id not consumed');
+   if(this.estopSeen.has(ownerId+':Reset:'+cmd.id))
     return this.reject(cmd,ERR.DUPLICATE,'safety replay: Reset id already succeeded in retention period');
-   // not recorded yet: failure must not consume the id (R5)
   }else{
-   if(now>cmd.expiry)return this.reject(cmd,ERR.EXPIRED,'expired command');
-   if(this.seen.has(cmd.id))return this.reject(cmd,ERR.DUPLICATE,'duplicate command id');
+   if(nowRaw>cmd.expiry)return this.reject(cmd,ERR.EXPIRED,'expired command');
+   if(expiredMatch&&leaseBefore.ownerId===ownerId)
+    return this.reject(cmd,ERR.LEASE_EXPIRED,'lease expired at entry, command refused');
+   const gate=this._leaseGate(cmd,now);if(gate)return gate;
+   // 去重按来源隔离：相同 commandId 不同来源不混淆。
+   const key=ownerId+':'+cmd.id;
+   if(this.seen.has(key))return this.reject(cmd,ERR.DUPLICATE,'duplicate command id');
    if(this.seen.size>=this.seenCapacity)
     return this.reject(cmd,ERR.DEDUP_FULL,
      'dedup cache full ('+this.seenCapacity+'), new command rejected; protected ids not evicted');
-   this.seen.set(cmd.id,retainUntil);
+   this.seen.set(key,retainUntil);
   }
   if(!this.connected&&!['EStop','Reset'].includes(cmd.action))return this.reject(cmd,ERR.DISCONNECTED,'disconnected');
   const res=this._dispatch(cmd.action,cmd.params,cmd);
-  if(res.ok){const key=cmd.action+':'+cmd.id;const e=this.executedIds.get(key);
+  if(res.ok){const key=ownerId+':'+cmd.action+':'+cmd.id;const e=this.executedIds.get(key);
    if(e)e.count++;else this.executedIds.set(key,{count:1,action:cmd.action,retainUntil});
-   if(cmd.action==='Reset'){ // record only on success (R5 retry semantics)
+   if(cmd.action==='Reset'){
     while(this.estopSeen.size>=this.estopSeenCapacity)
      this.estopSeen.delete(this.estopSeen.keys().next().value);
-    this.estopSeen.set(key,retainUntil);}}
+    this.estopSeen.set(ownerId+':Reset:'+cmd.id,retainUntil);}}
   return res;
  }
  // Legacy intent entry (Web page compatibility)
@@ -346,6 +539,8 @@ class ControlCore{
     return this.reject(cmd,ERR.ILLEGAL_STATE,'cannot Stop in '+s);
    case 'EStop':
     if(s==='STOPPED')return this.reject(cmd,ERR.LATCHED,'already latched');
+    this._cancelPending('estop',this._arbNow());
+    this._revokeLease('estop',this._arbNow(),false);
     this.estop=true;this.state='STOPPED';this._mintLatch();this._stopAll('estop');if(a)a.halted=true;
     return this.ok(cmd,'STOPPED latched, all actuators frozen, holding preserved');
    case 'Reset':
@@ -356,6 +551,8 @@ class ControlCore{
       'stale/unconfirmed Reset (not bound to current latch generation '+this.latchGeneration+'), latch kept');
     if(a&&Math.abs(a.telemetry().actualSpeed)>0.15)return this.reject(cmd,ERR.ILLEGAL_STATE,'not stopped');
     if(a){a.clearFault();a.halted=false;}this.fault=null;this.estop=false;this.resetNonce=null;
+    // Reset 不自动授权：租约已在锁存时撤销，此处不授予。
+    this._cancelPending('reset',this._arbNow());this._revokeLease('reset',this._arbNow(),false);
     this._stopAll('reset');this.state='OFFLINE';this._newSession(a,'session-ended:reset');
     return this.ok(cmd,'OFFLINE, re-Enable + fresh telemetry required');
    case 'Move':{
@@ -417,7 +614,7 @@ class ControlCore{
   return Math.hypot(g.x-c.x,g.y-c.y,g.z-c.z);}
  _gripper(action,cmd){const a=this.adapter;
   if(!this.canOperate())return this.reject(cmd,ERR.ILLEGAL_STATE,'gripper frozen in '+this.state);
-  if(!a.capabilities.arm)return this.reject(cmd,ERR.UNSUPPORTED,a.id+' no gripper');
+  if(!a.capabilities.arm||a.capabilities.gripper===false)return this.reject(cmd,ERR.UNSUPPORTED,a.id+' no gripper');
   {const r=this._requireTelemetry(cmd);if(r)return r;}
   const speed=Math.abs(a.telemetry().actualSpeed);
   if(action==='close'){
@@ -449,6 +646,7 @@ class ControlCore{
   if(c.held&&a&&a.holding){const g=this.gripperWorld();if(g){c.x=g.x;c.z=g.z;c.y=Math.max(0.3,g.y-0.18);}}
   else if(c.falling){c.y-=4.5*dt;if(c.y<=0.3){c.y=0.3;c.falling=false;}}}
  switchTo(next){const cmd=command('SwitchCarrier',{},this.now());
+  this._advanceArbitration();this._cancelPending('carrier-switch',this._arbNow());
   if(!next||!next.id)return this.reject(cmd,ERR.UNSUPPORTED,'no carrier');
   if(this.adapter&&next.id===this.adapter.id)return this.reject(cmd,ERR.ILLEGAL_STATE,'same carrier');
   if(this.state==='FAULT'||this.fault)return this.reject(cmd,ERR.LATCHED,'fault latched');
@@ -471,6 +669,7 @@ class ControlCore{
    old.apply({throttle:0,steer:0});old.cmd={throttle:0,steer:0};
    old.stopAckNonce=null;old.halted=true;}
   this.armDeadline=0;this.gripperDeadline=0;
+  this._revokeLease('carrier-switch',this._arbNow(),false);
   this._initialized=true;this.adapter=next;this.cmd={throttle:0,steer:0};this.lastMoveAt=0;
   next.safeInitialize();this._newSession(next,'session-ended:switch');
   if(next.fault){this.fault=fault(next.fault,'carrier fault');this.state='FAULT';this._mintLatch();}
@@ -481,13 +680,19 @@ class ControlCore{
   if(this.state==='ACTIVE')this.state='READY';return true;}
  injectFault(code,label){const cmd=command('InjectFault',{},this.now());
   if(!this.canOperate())return this.reject(cmd,ERR.ILLEGAL_STATE,'fault only READY/ACTIVE');
+  this._cancelPending('fault',this._arbNow());this._revokeLease('fault',this._arbNow(),false);
   this.fault=fault(code,label);this.state='FAULT';this._mintLatch();this._stopAll('fault');this.adapter.setFault(code);
   return this.ok(cmd,'FAULT latched');}
  // Link management: disconnect stops ALL actuators; reconnect starts a new
  // telemetry session and never auto-resumes; estop latch survives.
- onDisconnect(){this.connected=false;this._stopAll('disconnect');
+ onDisconnect(){this.connected=false;
+  this._cancelPending('disconnect',this._arbNow());
+  this._revokeLease('disconnect',this._arbNow(),false);
+  this._stopAll('disconnect');
   if(this.state==='ACTIVE')this.state='READY';}
- onReconnect(){this.connected=true;this._stopAll('reconnect');this._newSession(this.adapter,'session-ended:reconnect');
+ onReconnect(){this.connected=true;this._cancelPending('reconnect',this._arbNow());
+  this._revokeLease('reconnect',this._arbNow(),false);
+  this._stopAll('reconnect');this._newSession(this.adapter,'session-ended:reconnect');
   if(this.estop)this.state='STOPPED';
   else if(this.fault)this.state='FAULT';
   else if(this.state==='ACTIVE')this.state='READY';}
@@ -518,6 +723,11 @@ class ControlCore{
   const liveCmd=!!(this.cmd.throttle||this.cmd.steer);
   if(liveCmd&&(this.estop||this.fault||!this.connected||!this.canOperate()))
    breaches.push('live-cmd-while-latched');
+  if(liveCmd&&!this.estop&&!this.fault&&
+     (!this.lease||this._arbNow(now)>=this.lease.expiresAt||
+      this.lease.carrierId!==(a&&a.id)||this.lease.sessionId!==this.sessionId))
+   breaches.push('live-cmd-without-lease');
+  if(this.lease&&this.pendingHandover)breaches.push('lease-and-pending-both');
   if(this.lastTelemetryAt!==null&&this.lastTelemetryAt>now)
    breaches.push('telemetry-permit-future-anchor');
   if(this.lastTelemetrySampleAgeMs!==null&&
@@ -564,6 +774,7 @@ class ControlCore{
     this._stopAll('invariant');}
   return fresh;}
  tick(now=this.now()){
+  this._advanceArbitration(now);
   this.checkInvariants(now);
   if(!this.canOperate()&&(this.cmd.throttle||this.cmd.steer))this._zero('not-operable');
   // Move-command timeout: chassis input stale -> stop chassis.
@@ -594,6 +805,8 @@ class ControlCore{
    armDeadline:this.armDeadline,gripperDeadline:this.gripperDeadline,seenSize:this.seen.size,
    stopRecord:this.stopRecord,stopHistorySize:this.stopHistory.length,
    violations:this.violations,lastInvariantBreaches:this.lastInvariantBreaches,
+   lease:this.leaseSnapshot(),pendingHandover:this.pendingHandover?{...this.pendingHandover}:null,
+   arbitrationEvents:this.arbitrationEvents.slice(),
    lastRejection:this.lastRejection};}
 }
 function isObjCmd(c){return c!==null&&typeof c==='object'&&!Array.isArray(c);}

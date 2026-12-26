@@ -245,6 +245,7 @@ button.unsupported{opacity:.5; border-style:dashed}
   <nav class="seg glass" aria-label="载体切换">
     <button id="carrierA" class="on">R-01 四轮</button>
     <button id="carrierB">R-02 六轮+臂</button>
+    <button id="carrierC">R-03 巡检无臂</button>
   </nav>
   <div class="spacer"></div>
   <nav class="seg glass" aria-label="视角">
@@ -262,6 +263,7 @@ button.unsupported{opacity:.5; border-style:dashed}
     <div class="chip" id="faultChip"><span>故障</span><b id="stFault">无</b></div>
     <div class="chip" id="estopChip"><span>急停锁存</span><b id="stEstop">否</b></div>
     <div class="chip"><span>电量</span><b id="stBatt">—</b></div>
+    <div class="chip"><span>控制者 / 剩余租期</span><b id="stLease">—</b></div>
     <div class="chip"><span>V0.2 任务阶段</span><b id="stTask">—</b></div>
     <div class="chip"><span>夹爪 / 持有方块</span><b id="stHold">—</b></div>
     <div class="chip" id="nextChip"><span>下一步</span><b id="stNext">—</b></div>
@@ -466,7 +468,16 @@ var Intent = {
   /* R5 复位必须绑定当前锁存代际：confirm + latchGen + resetNonce，
      在发出时刻从中枢读取；旧代际/过期/未确认 Reset 绝不解新锁存。 */
   reset: function(core){ return _intent("Reset",5000,
-    {confirm:true,latchGen:core.latchGeneration,resetNonce:core.resetNonce}); }
+    {confirm:true,latchGen:core.latchGeneration,resetNonce:core.resetNonce}); },
+  /* V0.4 控制权仲裁意图：身份由注册表绑定，自声明类型/优先级不采信 */
+  acquire: function(ownerId,ttlMs){ return _intent("AcquireControl",1000,
+    {ownerId:ownerId,ttlMs:ttlMs}); },
+  renew: function(lease,ttlMs){ return _intent("RenewControl",1000,
+    {ownerId:lease.ownerId,leaseId:lease.leaseId,generation:lease.generation,ttlMs:ttlMs}); },
+  release: function(lease){ return _intent("ReleaseControl",1000,
+    {ownerId:lease.ownerId,leaseId:lease.leaseId,generation:lease.generation}); },
+  withSource: function(intent,lease){ intent.source={ownerId:lease.ownerId,
+    leaseId:lease.leaseId,generation:lease.generation}; return intent; }
 };
 /* V0.2 作业世界：方块 / 作业区 / 放置区。属于环境，不属于某个载体；
    中枢用它做抓取与放置判定，适配器只报告末端与夹爪实测。 */
@@ -516,6 +527,11 @@ function ControlCore(onEvent){
   this.stopRecord=null; this.stopHistory=[];
   this.violations=0; this._invariantActive=new Set();
   this.lastInvariantBreaches=[]; this.invariantBreachLog=[];
+  /* V0.4 控制权仲裁：注册表绑定类型，Manual3>AI2>Script1 */
+  this.sources={"local-manual":"Manual","ai-1":"AI","script-1":"Script"};
+  this.lease=null; this.pendingHandover=null; this.leaseGeneration=0;
+  this.arbitrationEvents=[]; this._arbClockHigh=-Infinity;
+  this.handoverTimeoutMs=3000; this.manualLeaseTtlMs=600000;
   this._resetTaskStats();
 }
 /* R5：每次新锁存生成新代际+nonce，旧 Reset 绑定随即失效。 */
@@ -531,6 +547,166 @@ ControlCore.prototype._resetTaskStats=function(){
     lastPlacement:null, lastEvent:"任务待开始"};
 };
 ControlCore.prototype.attachWorld=function(world){ this.world=world; };
+/* ===== V0.4 控制权仲裁（与 Node core 同步）===== */
+ControlCore.prototype._arbNow=function(now){
+  now=(now===undefined?performance.now():now);
+  if(now>this._arbClockHigh) this._arbClockHigh=now;
+  return this._arbClockHigh; /* 回拨不延长、不复活 */
+};
+ControlCore.prototype._priorityOf=function(ownerId){
+  var t=this.sources[ownerId];
+  return t==="Manual"?3:t==="AI"?2:t==="Script"?1:0;
+};
+ControlCore.prototype._arbEvent=function(type,f){
+  f=f||{}; f.type=type; f.at=this._arbNow();
+  this.arbitrationEvents.push(f);
+  while(this.arbitrationEvents.length>64) this.arbitrationEvents.shift();
+};
+ControlCore.prototype.leaseSnapshot=function(){
+  if(!this.lease) return null;
+  var eff=this._arbNow(), o={}, k;
+  for(k in this.lease) o[k]=this.lease[k];
+  o.priority=this._priorityOf(o.ownerId);
+  o.remainingMs=Math.max(0,o.expiresAt-eff);
+  return o;
+};
+ControlCore.prototype._grantLease=function(ownerId,ttlMs,now,reason){
+  this._freezeActuators(); this.cmd={throttle:0,steer:0};
+  if(this.adapter) this.adapter.apply(this.cmd);
+  var gen=++this.leaseGeneration;
+  this.lease={ownerId:ownerId,sourceType:this.sources[ownerId],
+    leaseId:"lease-"+gen+"-"+((globalThis.crypto&&crypto.randomUUID)
+      ?crypto.randomUUID():Math.random().toString(36).slice(2)+Date.now().toString(36)),
+    generation:gen,carrierId:this.adapter?this.adapter.id:null,
+    sessionId:this.sessionId,grantedAt:now,expiresAt:now+ttlMs};
+  this._arbEvent("granted",{ownerId:ownerId,sourceType:this.lease.sourceType,
+    leaseId:this.lease.leaseId,generation:gen,reason:reason});
+  return this.leaseSnapshot();
+};
+ControlCore.prototype._revokeLease=function(reason,stop){
+  if(!this.lease) return false;
+  var old=this.lease; this.lease=null;
+  this._arbEvent("revoked",{ownerId:old.ownerId,leaseId:old.leaseId,
+    generation:old.generation,reason:reason});
+  if(stop){ this._stopAll(reason); if(this.state==="ACTIVE") this.state="READY"; }
+  return true;
+};
+ControlCore.prototype._cancelPending=function(reason){
+  if(!this.pendingHandover) return false;
+  var p=this.pendingHandover; this.pendingHandover=null;
+  this._arbEvent("handover-cancelled",{ownerId:p.ownerId,reason:reason});
+  return true;
+};
+ControlCore.prototype._advanceArbitration=function(nowRaw){
+  var now=this._arbNow(nowRaw);
+  if(this.lease&&now>=this.lease.expiresAt)
+    this._revokeLease("lease-expired",true);
+  if(this.pendingHandover){
+    var p=this.pendingHandover;
+    if(now>=p.deadlineAt) this._cancelPending("handover-timeout");
+    else if(this.adapter&&Math.abs(this._adapterSpeed())<=0.05&&!this._armPending()){
+      this.pendingHandover=null;
+      this._grantLease(p.ownerId,p.ttlMs,now,"preempt-handover");
+      if(this.state==="ACTIVE") this.state="READY";
+    }
+  }
+  return now;
+};
+ControlCore.prototype._selfDeclaredMismatch=function(ownerId,claim){
+  if(!claim) return false;
+  var t=this.sources[ownerId]; if(!t) return false;
+  if(claim.sourceType!==undefined&&claim.sourceType!==t) return true;
+  if(claim.priority!==undefined&&claim.priority!==this._priorityOf(ownerId)) return true;
+  return false;
+};
+ControlCore.prototype._arbReject=function(intent,code,why){
+  this.reject(intent,why,code);
+  return {ok:false,code:code,reason:why};
+};
+ControlCore.prototype._acquire=function(intent,now){
+  var ownerId=intent.ownerId;
+  if(!this.sources[ownerId])
+    return this._arbReject(intent,1020,"UNKNOWN_SOURCE 未知来源 "+ownerId);
+  if(this._selfDeclaredMismatch(ownerId,intent)||this._selfDeclaredMismatch(ownerId,intent.source))
+    return this._arbReject(intent,1011,"INVALID 自声明类型/优先级不采信");
+  if(!this.adapter) return this._arbReject(intent,1004,"ILLEGAL_STATE 无载体");
+  if(!this.connected) return this._arbReject(intent,1009,"DISCONNECTED 已断连");
+  if(this.estop||this.fault||this.state==="STOPPED"||this.state==="FAULT")
+    return this._arbReject(intent,1005,"LATCHED 锁存中不授予控制权");
+  var ttl=intent.ttlMs||10000;
+  if(this.pendingHandover)
+    return this._arbReject(intent,1019,"HANDOVER_PENDING 交接进行中");
+  if(!this.lease)
+    return {ok:true,code:0,lease:this._grantLease(ownerId,ttl,now,"acquire")};
+  if(this.lease.ownerId===ownerId)
+    return this._arbReject(intent,1021,"ALREADY_OWNER 已是持有者，续租走 RenewControl");
+  if(this._priorityOf(ownerId)<=this._priorityOf(this.lease.ownerId)){
+    this._arbEvent("acquire-rejected",{ownerId:ownerId,code:1018,holder:this.lease.ownerId});
+    return this._arbReject(intent,1018,"PRIORITY 低/同级不能抢占 "+this.lease.ownerId);
+  }
+  var from=this.lease.ownerId; this.lease=null;
+  this._arbEvent("preempt-start",{ownerId:ownerId,fromOwnerId:from});
+  this._stopAll("preempt"); if(this.state==="ACTIVE") this.state="READY";
+  this.pendingHandover={ownerId:ownerId,sourceType:this.sources[ownerId],ttlMs:ttl,
+    requestedAt:now,deadlineAt:now+this.handoverTimeoutMs,
+    carrierId:this.adapter.id,sessionId:this.sessionId,fromOwnerId:from};
+  this._advanceArbitration(now);
+  if(this.lease&&this.lease.ownerId===ownerId)
+    return {ok:true,code:0,lease:this.leaseSnapshot()};
+  var pend={},k; for(k in this.pendingHandover) pend[k]=this.pendingHandover[k];
+  return {ok:true,code:0,pending:pend};
+};
+ControlCore.prototype._renew=function(intent,now){
+  if(!this.sources[intent.ownerId])
+    return this._arbReject(intent,1020,"UNKNOWN_SOURCE 未知来源 "+intent.ownerId);
+  if(!this.lease) return this._arbReject(intent,1014,"NO_LEASE 无租约可续");
+  var l=this.lease;
+  if(l.ownerId!==intent.ownerId||l.leaseId!==intent.leaseId||l.generation!==intent.generation)
+    return this._arbReject(intent,1017,"LEASE_STALE 续租凭证不匹配（旧租约/代际）");
+  l.expiresAt=now+(intent.ttlMs||10000);
+  this._arbEvent("renewed",{ownerId:intent.ownerId,leaseId:l.leaseId,generation:l.generation});
+  return {ok:true,code:0,lease:this.leaseSnapshot()};
+};
+ControlCore.prototype._release=function(intent,now){
+  if(!this.sources[intent.ownerId])
+    return this._arbReject(intent,1020,"UNKNOWN_SOURCE 未知来源 "+intent.ownerId);
+  if(!this.lease) return this._arbReject(intent,1014,"NO_LEASE 无租约可释放");
+  var l=this.lease;
+  if(l.ownerId!==intent.ownerId||l.leaseId!==intent.leaseId||l.generation!==intent.generation)
+    return this._arbReject(intent,1017,"LEASE_STALE 释放凭证不匹配（旧租约/代际）");
+  this._revokeLease("lease-release",true);
+  return {ok:true,code:0};
+};
+ControlCore.prototype._leaseGate=function(intent){
+  var exempt={EStop:1,Reset:1,AcquireControl:1,RenewControl:1,ReleaseControl:1};
+  if(exempt[intent.type]) return null;
+  if(this.estop||this.fault) return null;
+  var ownerId=intent.source?intent.source.ownerId:"local-manual";
+  if(intent.source&&!this.sources[ownerId]){
+    this.reject(intent,"UNKNOWN_SOURCE 未知来源 "+ownerId,1020); return false;
+  }
+  if(this._selfDeclaredMismatch(ownerId,intent.source)){
+    this.reject(intent,"INVALID 自声明类型/优先级不采信",1011); return false;
+  }
+  if(this.pendingHandover){
+    this.reject(intent,"HANDOVER_PENDING 交接进行中，暂无持有者",1019); return false;
+  }
+  if(!this.lease){
+    this.reject(intent,"NO_LEASE 无控制租约，先申请",1014); return false;
+  }
+  if(this.lease.ownerId!==ownerId){
+    this.reject(intent,"NOT_OWNER 控制权在 "+this.lease.ownerId,1015); return false;
+  }
+  if(intent.source&&(intent.source.leaseId!==this.lease.leaseId||
+     intent.source.generation!==this.lease.generation)){
+    this.reject(intent,"LEASE_STALE 旧租约凭证",1017); return false;
+  }
+  if(this.lease.carrierId!==(this.adapter&&this.adapter.id)||
+     this.lease.sessionId!==this.sessionId){
+    this.reject(intent,"LEASE_STALE 租约绑定旧载体/会话",1017); return false;
+  }
+  return true;
+};
 ControlCore.prototype._supersedeStopConfirmations=function(reason){
   var now=performance.now(), n=0;
   this.stopHistory.forEach(function(r){
@@ -619,6 +795,8 @@ ControlCore.prototype.attach = function(adapter){
   else if(this.fault){ this.state="FAULT"; if(!this.resetNonce) this._mintLatch(); }
   else if(adapter.fault){ this.fault={code:adapter.fault,label:"载体自带故障"}; this.state="FAULT"; this._mintLatch(); }
   else this.state = "OFFLINE";
+  if(this.state==="OFFLINE")
+    this._grantLease("local-manual",this.manualLeaseTtlMs,this._arbNow(),"attach");
   return true;
 };
 ControlCore.prototype._freezeArm=function(){
@@ -815,11 +993,15 @@ ControlCore.prototype._stopAll=function(reason,opts){
   return rec;
 };
 ControlCore.prototype.onDisconnect=function(){
-  this.connected=false; this._stopAll("disconnect");
+  this.connected=false;
+  this._cancelPending("disconnect"); this._revokeLease("disconnect",false);
+  this._stopAll("disconnect");
   if(this.state==="ACTIVE") this.state="READY";
 };
 ControlCore.prototype.onReconnect=function(){
-  this.connected=true; this._stopAll("reconnect"); this._newSession(this.adapter,"session-ended:reconnect");
+  this.connected=true;
+  this._cancelPending("reconnect"); this._revokeLease("reconnect",false);
+  this._stopAll("reconnect"); this._newSession(this.adapter,"session-ended:reconnect");
   if(this.estop) this.state="STOPPED";
   else if(this.fault) this.state="FAULT";
   else if(this.state==="ACTIVE") this.state="READY";
@@ -833,6 +1015,11 @@ ControlCore.prototype.checkInvariants=function(now){
   var liveCmd=!!(this.cmd.throttle||this.cmd.steer);
   if(liveCmd&&(this.estop||this.fault||!this.connected||!this.canOperate()))
     breaches.push("live-cmd-while-latched");
+  if(liveCmd&&!this.estop&&!this.fault&&
+     (!this.lease||this._arbNow(now)>=this.lease.expiresAt||
+      this.lease.carrierId!==(a&&a.id)||this.lease.sessionId!==this.sessionId))
+    breaches.push("live-cmd-without-lease");
+  if(this.lease&&this.pendingHandover) breaches.push("lease-and-pending-both");
   if(this.lastTelemetryAt!==null&&this.lastTelemetryAt>now)
     breaches.push("telemetry-permit-future-anchor");
   if(this.lastTelemetrySampleAgeMs!==null&&
@@ -892,7 +1079,7 @@ ControlCore.prototype.checkInvariants=function(now){
   return fresh;
 };
 ControlCore.prototype._validateIntent=function(intent){
-  var KNOWN={Enable:1,Disable:1,Stop:1,EStop:1,Reset:1,Move:1,SetArmPose:1,SetArmTarget:1,Gripper:1,ResetTask:1,ForceResetTask:1};
+  var KNOWN={Enable:1,Disable:1,Stop:1,EStop:1,Reset:1,Move:1,SetArmPose:1,SetArmTarget:1,Gripper:1,ResetTask:1,ForceResetTask:1,AcquireControl:1,RenewControl:1,ReleaseControl:1};
   if(!intent||typeof intent!=="object") return "指令非对象";
   if(intent.kind!=="Command") return "kind 必须为 Command";
   if(intent.version!==3) return "不支持的协议版本 "+intent.version;
@@ -920,17 +1107,61 @@ ControlCore.prototype._validateIntent=function(intent){
       return "resetNonce 非法";
   }
   if(intent.type==="ForceResetTask"&&intent.confirm!==true) return "ForceResetTask 需要 confirm:true";
+  if(intent.source!==undefined){
+    if(!intent.source||typeof intent.source!=="object") return "source 必须为对象";
+    if(typeof intent.source.ownerId!=="string"||!intent.source.ownerId) return "source.ownerId 非法";
+    if(intent.source.leaseId!==undefined&&intent.source.leaseId!==null&&
+       typeof intent.source.leaseId!=="string") return "source.leaseId 非法";
+    if(intent.source.generation!==undefined&&intent.source.generation!==null&&
+       !Number.isInteger(intent.source.generation)) return "source.generation 非法";
+  }
+  if(intent.type==="AcquireControl"&&
+     (typeof intent.ownerId!=="string"||!intent.ownerId)) return "ownerId 非法";
+  if((intent.type==="RenewControl"||intent.type==="ReleaseControl")&&
+     (typeof intent.ownerId!=="string"||typeof intent.leaseId!=="string"||
+      !Number.isInteger(intent.generation))) return "租约凭证字段非法";
   return null;
 };
 ControlCore.prototype.dispatch = function(intent){
   var s = this.state;
   var verr=this._validateIntent(intent);
   if(verr) return this.reject(intent&&intent.type?intent:{type:"?"},"协议校验拒绝："+verr);
-  var nowMs=performance.now();
+  var nowRaw=performance.now();
+  var effNow=this._arbNow(nowRaw);
+  var leaseBefore=this.lease;
+  var expiredMatch=!!(leaseBefore&&effNow>=leaseBefore.expiresAt);
+  var nowMs=this._advanceArbitration(nowRaw);
   for(var e of this.seen) if(e[1]<nowMs) this.seen.delete(e[0]);
   for(var e2 of this.estopSeen) if(e2[1]<nowMs) this.estopSeen.delete(e2[0]);
   for(var x of this.executedIds) if(x[1].retainUntil<nowMs) this.executedIds.delete(x[0]);
   var retainUntil=Math.max(intent.expiry,nowMs)+this.seenRetentionMs;
+  var ownerId=intent.source?intent.source.ownerId:
+    ((intent.type==="AcquireControl"||intent.type==="RenewControl"||
+      intent.type==="ReleaseControl")?intent.ownerId:"local-manual");
+  /* V0.4 仲裁动作：去重按来源隔离，失败不消费 id */
+  if(intent.type==="AcquireControl"||intent.type==="RenewControl"||
+     intent.type==="ReleaseControl"){
+    if(nowRaw>intent.expiry) return this.reject(intent,"仲裁指令已过期",1001);
+    var akey=ownerId+":"+intent.id;
+    if(this.seen.has(akey)) return this.reject(intent,"重复指令 id（同来源）",1002);
+    var ares;
+    if(intent.type==="AcquireControl") ares=this._acquire(intent,nowMs);
+    else if(intent.type==="RenewControl"){
+      if(expiredMatch&&leaseBefore.ownerId===intent.ownerId&&
+         leaseBefore.leaseId===intent.leaseId&&leaseBefore.generation===intent.generation)
+        ares=this._arbReject(intent,1016,"LEASE_EXPIRED 到期边界续租拒绝");
+      else ares=this._renew(intent,nowMs);
+    }else ares=this._release(intent,nowMs);
+    this.lastArbResult=ares;
+    if(ares.ok){
+      this.seen.set(akey,retainUntil);
+      var ekey2=ownerId+":"+intent.type+":"+intent.id;
+      var ex2=this.executedIds.get(ekey2);
+      if(ex2) ex2.count++;
+      else this.executedIds.set(ekey2,{count:1,action:intent.type,retainUntil:retainUntil});
+    }
+    return ares.ok;
+  }
   /* R4 安全通道：EStop 不受普通去重拦截（与 Move 同 id、缓存满、
      过期、断连均不阻断）。重放策略：安全 id（action:id）记入专用
      安全日志，保留窗内重放（含复位后急停、过期信封）拒绝且不重新
@@ -940,33 +1171,42 @@ ControlCore.prototype.dispatch = function(intent){
      R5 Reset：只豁免普通去重/满缓存（锁存恢复不可被堵死），不豁免
      过期，且必须绑定当前锁存代际（_dispatchSwitch 校验）；失败不
      消费安全 id（停稳后同 id 可重试），成功才记入安全日志。 */
+  /* 页面手动通道：Enable 按下即操作者重新申请本地租约再启动
+     （Reset/切换/重连后旧租约已失效，不自动恢复运动） */
+  if(intent.type==="Enable"&&!intent.source&&!this.lease&&
+     !this.pendingHandover&&!this.estop&&!this.fault&&this.connected)
+    this._acquire({type:"AcquireControl",ownerId:"local-manual",
+      ttlMs:this.manualLeaseTtlMs},nowMs);
   if(intent.type==="EStop"){
-    var skey=intent.type+":"+intent.id;
+    var skey=ownerId+":"+intent.type+":"+intent.id;
     if(this.estopSeen.has(skey))
       return this.reject(intent,"安全指令重放拒绝：该 id 已在保留窗内呈现过");
     while(this.estopSeen.size>=this.estopSeenCapacity)
       this.estopSeen.delete(this.estopSeen.keys().next().value);
     this.estopSeen.set(skey,retainUntil);
   }else if(intent.type==="Reset"){
-    if(nowMs>intent.expiry)
+    if(nowRaw>intent.expiry)
       return this.reject(intent,"Reset 已过期，锁存保持，id 未消费");
-    if(this.estopSeen.has("Reset:"+intent.id))
+    if(this.estopSeen.has(ownerId+":Reset:"+intent.id))
       return this.reject(intent,"安全指令重放拒绝：该 Reset id 已成功执行过");
   }else{
     /* 过期先于去重写入：过期指令不消费 id，可同 id 重发 */
-    if(nowMs>intent.expiry)
-      return this.reject(intent,"指令已过期（"+Math.round(nowMs-intent.issuedAt)+"ms），拒绝执行");
-    /* 去重容量：先查重，保护期内 id 永不淘汰；缓存满拒绝新指令，不消费 id。 */
-    if(this.seen.has(intent.id)) return this.reject(intent,"重复指令 id，拒绝重复执行");
+    if(nowRaw>intent.expiry)
+      return this.reject(intent,"指令已过期（"+Math.round(nowRaw-intent.issuedAt)+"ms），拒绝执行");
+    if(expiredMatch&&leaseBefore.ownerId===ownerId)
+      return this.reject(intent,"LEASE_EXPIRED 入口查租约已到期，拒绝",1016);
+    if(this._leaseGate(intent)===false) return false;
+    /* 去重按来源隔离；容量：先查重，保护期内 id 永不淘汰 */
+    if(this.seen.has(ownerId+":"+intent.id)) return this.reject(intent,"重复指令 id，拒绝重复执行");
     if(this.seen.size>=this.seenCapacity)
       return this.reject(intent,"去重缓存已满（"+this.seenCapacity+"），新指令拒绝，保护期内 id 不淘汰");
-    this.seen.set(intent.id,retainUntil);
+    this.seen.set(ownerId+":"+intent.id,retainUntil);
   }
   if(!this.connected&&intent.type!=="EStop"&&intent.type!=="Reset")
     return this.reject(intent,"已断连，指令拒绝");
   var res=this._dispatchSwitch(intent);
   if(res){
-    var key=intent.type+":"+intent.id;
+    var key=ownerId+":"+intent.type+":"+intent.id;
     var ex=this.executedIds.get(key);
     if(ex) ex.count++;
     else this.executedIds.set(key,{count:1,action:intent.type,retainUntil:retainUntil});
@@ -1005,6 +1245,7 @@ ControlCore.prototype._dispatchSwitch = function(intent){
       return this.reject(intent,"非法转换："+s+" 不能 Stop"+(s==="OFFLINE"?"（未启动）":"（锁存保持，先复位）"));
     case "EStop":
       if(s==="STOPPED") return this.reject(intent,"急停已锁存，无需重复触发");
+      this._cancelPending("estop"); this._revokeLease("estop",false);
       this.estop=true; this.state="STOPPED"; this._mintLatch(); this._stopAll("estop");
       if(this.adapter) this.adapter.halted=true;   // 全停：驱动+机械臂+夹爪一起冻结，持有不脱落
       this.emit("rej","⛔ E-STOP 急停全停锁存 → STOPPED（驱动/机械臂/夹爪全冻结，持有保持；普通指令/切换/Disable 均不可绕过）"); return true;
@@ -1019,6 +1260,7 @@ ControlCore.prototype._dispatchSwitch = function(intent){
         return this.reject(intent,"载体未停稳（实际速度 "+this.adapter.telemetry().actualSpeed.toFixed(2)+" m/s），拒绝复位（id 未消费，停稳后可同 id 重试）");
       this.adapter.clearFault(); this.adapter.halted=false;
       this.fault=null; this.estop=false; this.resetNonce=null;
+      this._cancelPending("reset"); this._revokeLease("reset",false); /* Reset 不自动授权 */
       this._stopAll("reset"); this.state="OFFLINE";
       this._newSession(this.adapter,"session-ended:reset");
       this.emit("sys","复位完成 → OFFLINE（须重新 Enable 才能操作）"); return true;
@@ -1027,7 +1269,7 @@ ControlCore.prototype._dispatchSwitch = function(intent){
         return this.reject(intent,"状态 "+s+" 拒绝姿态指令（先启动，且锁存时不可操作）");
       var cap=this.adapter.capabilities;
       if(cap.poses.indexOf(intent.pose)<0)
-        return this.reject(intent,this.adapter.id+" 不支持姿态 "+intent.pose+"（能力："+cap.actuator+"，支持 "+cap.poses.join("/")+"）");
+        return this.reject(intent,"UNSUPPORTED "+this.adapter.id+" 不支持姿态 "+intent.pose+"（能力："+cap.actuator+"，支持 "+cap.poses.join("/")+"）",1003);
       if(this._requireTelemetry(intent)) return false;
       if(cap.arm){
         /* 机械臂姿态预设 = 末端目标预设，仍走同一条校验路径 */
@@ -1035,7 +1277,7 @@ ControlCore.prototype._dispatchSwitch = function(intent){
                     cruise:{reach:1.5,height:1.9,lateral:0},
                     reach:{reach:2.3,height:1.2,lateral:0},
                     grab:{reach:2.0,height:0.45,lateral:0}}[intent.pose];
-        return this.dispatch(Intent.armTarget(preset));
+        var sub=Intent.armTarget(preset); sub.source=intent.source; return this.dispatch(sub);
       }
       this.adapter.setArmPose(intent.pose);
       this._noteMotionResumed("SetArmPose");
@@ -1045,7 +1287,7 @@ ControlCore.prototype._dispatchSwitch = function(intent){
       if(s!=="READY" && s!=="ACTIVE")
         return this.reject(intent,"状态 "+s+" 拒绝机械臂指令（先启动，且锁存时全冻结）");
       if(!this.adapter.capabilities.arm)
-        return this.reject(intent,this.adapter.id+" 无机械臂（"+this.adapter.capabilities.actuator+"），末端目标指令拒绝——切到 R-02 执行搬运任务");
+        return this.reject(intent,"UNSUPPORTED "+this.adapter.id+" 无机械臂（"+this.adapter.capabilities.actuator+"），末端目标指令拒绝——切到 R-02 执行搬运任务",1003);
       var t=intent.target||{}, ws=this.adapter.capabilities.workspace;
       if(typeof t.reach!=="number"||!Number.isFinite(t.reach)||
          typeof t.height!=="number"||!Number.isFinite(t.height)||
@@ -1141,8 +1383,8 @@ ControlCore.prototype._gripper=function(intent){
   var s=this.state, a=this.adapter;
   if(s!=="READY" && s!=="ACTIVE")
     return this.reject(intent,"状态 "+s+" 拒绝夹爪指令（锁存时夹爪冻结）");
-  if(!a.capabilities.arm)
-    return this.reject(intent,a.id+" 无机械臂/夹爪，抓取指令拒绝——切到 R-02");
+  if(!a.capabilities.arm||a.capabilities.gripper===false)
+    return this.reject(intent,"UNSUPPORTED "+a.id+" 无机械臂/夹爪，抓取指令拒绝——切到 R-02",1003);
   if(this._requireTelemetry(intent)) return false;
   var speed=Math.abs(a.telemetry().actualSpeed);
   if(intent.action==="close"){
@@ -1262,6 +1504,7 @@ ControlCore.prototype.taskInfo=function(){
    ⑤ 交接后为 OFFLINE（或 STOPPED 锁存），必须重新 Enable。 */
 ControlCore.prototype.switchTo = function(next){
   var intent={type:"SwitchCarrier"};
+  this._advanceArbitration(); this._cancelPending("carrier-switch");
   if(!next) return this.reject(intent,"目标载体不存在");
   if(this.adapter && next.id===this.adapter.id)
     return this.reject(intent,"已是当前载体 "+next.id+"，无需切换");
@@ -1290,6 +1533,7 @@ ControlCore.prototype.switchTo = function(next){
     old.stopAckNonce=null; old.halted=true;
   }
   this.armDeadline=0; this.gripperDeadline=0;
+  this._revokeLease("carrier-switch",false);
   this.adapter=next;
   this.cmd={throttle:0,steer:0}; this.lastMoveAt=0;
   next.safeInitialize(); this._newSession(next,"session-ended:switch");
@@ -1319,11 +1563,13 @@ ControlCore.prototype.injectFault = function(code,label){
   var intent={type:"InjectFault"};
   if(this.state!=="READY" && this.state!=="ACTIVE")
     return this.reject(intent,"状态 "+this.state+" 不能注入故障（仅 READY/ACTIVE）");
+  this._cancelPending("fault"); this._revokeLease("fault",false);
   this.fault={code:code,label:label}; this.state="FAULT"; this._mintLatch();
   this._stopAll("fault"); this.adapter.setFault(code);
   this.emit("rej","⚠ 故障 "+code+" "+label+" → FAULT 锁存"); return true;
 };
 ControlCore.prototype.tick = function(now){
+  this._advanceArbitration(now);
   this.checkInvariants(now);
   /* 不变量：非可操作状态下绝不允许残留运动指令 */
   if(!this.canOperate() && (this.cmd.throttle!==0 || this.cmd.steer!==0)) this._zeroCmd();
@@ -1348,8 +1594,8 @@ ControlCore.prototype.tick = function(now){
   }
   this._checkActualStop(null);
 };
-ControlCore.prototype.reject = function(intent,why){
-  this.lastRejection={type:intent.type, reason:why, at:performance.now()};
+ControlCore.prototype.reject = function(intent,why,code){
+  this.lastRejection={type:intent.type, reason:why, code:code||null, at:performance.now()};
   var key=intent.type+"|"+why, now=performance.now();
   if(key!==this._rejKey || now-this._rejAt>1200){   // 同因拒绝限频，避免按住按键刷屏
     this._rejKey=key; this._rejAt=now;
@@ -1373,7 +1619,9 @@ var ARM_POSES = {
   stow:  {base:0.0, shoulder:-0.95, elbow:2.15, wrist:-1.1, grip:0},
   cruise:{base:0.0, shoulder:-0.35, elbow:0.85, wrist:-0.5, grip:0},
   reach: {base:0.55,shoulder:0.28,  elbow:0.15, wrist:-0.35,grip:0.6},
-  grab:  {base:-0.4,shoulder:0.72,  elbow:-0.55,wrist:0.5,  grip:1}
+  grab:  {base:-0.4,shoulder:0.72,  elbow:-0.55,wrist:0.5,  grip:1},
+  park:  {base:0.0, shoulder:-0.6,  elbow:1.4,  wrist:-0.8, grip:0},
+  scan:  {base:0.9, shoulder:-0.2,  elbow:0.6,  wrist:-0.4, grip:0}
 };
 function BaseAdapter(id,capabilities,accel,turnRate,startX,startZ,startHeading){
   this.id=id; this.capabilities=capabilities;
@@ -1458,7 +1706,7 @@ BaseAdapter.prototype.telemetry=function(){
 function WheeledAdapter(){
   BaseAdapter.call(this,"R-01",
     {maxSpeed:7.5, drive:"四轮", actuator:"传感器桅杆", arm:false,
-     poses:["stow","cruise"], label:"巡行者 R-01 · 四轮+桅杆"},
+     poses:["stow","cruise"], gripper:false, label:"巡行者 R-01 · 四轮+桅杆"},
     4.6,1.15,-8,13,Math.PI);
   this.radius=0.95;
 }
@@ -1477,7 +1725,7 @@ WheeledAdapter.prototype.telemetry=function(){
 function SixWheelArmAdapter(){
   BaseAdapter.call(this,"R-02",
     {maxSpeed:4.6, drive:"六轮摇臂", actuator:"三关节机械臂+夹爪", arm:true,
-     poses:["stow","cruise","reach","grab"], label:"拓荒者 R-02 · 六轮+机械臂",
+     poses:["stow","cruise","reach","grab"], gripper:true, label:"拓荒者 R-02 · 六轮+机械臂",
      workspace:{reach:[0.5,2.8],height:[0.25,2.7],lateral:[-1.3,1.3]}},
     2.7,0.8,0,13,Math.PI);
   this.radius=1.2;
@@ -1510,6 +1758,30 @@ SixWheelArmAdapter.prototype.telemetry=function(){
   tm.grip=this.gripper; tm.gripper=this.gripper; tm.holding=this.holding;
   tm.armTarget={reach:this.armTarget.reach,height:this.armTarget.height,lateral:this.armTarget.lateral};
   tm.armActual={reach:this.armActual.reach,height:this.armActual.height,lateral:this.armActual.lateral};
+  return tm;
+};
+
+/* 巡检者 R-03：履带底盘 + 云台，无机械臂无夹爪，慢速，park/scan 姿态，
+   无工作空间（能力缺失型；中枢只读 capabilities，不按 id 特判） */
+function SurveyAdapter(){
+  BaseAdapter.call(this,"R-03",
+    {maxSpeed:2.2, drive:"履带", actuator:"云台", arm:false, gripper:false,
+     poses:["park","scan"], workspace:null, label:"巡检者 R-03 · 履带+云台（无臂）"},
+    1.8,0.6,8,13,Math.PI);
+  this.radius=0.85; this.pose="park";
+}
+SurveyAdapter.prototype=Object.create(BaseAdapter.prototype);
+SurveyAdapter.prototype.safeInitialize=function(){
+  BaseAdapter.prototype.safeInitialize.call(this); this.pose="park";
+};
+SurveyAdapter.prototype.stepActuator=function(dt){
+  var t=ARM_POSES[this.pose], k=1-Math.exp(-2.4*dt);
+  this.arm.base=lerp(this.arm.base,t.base,k);
+  this.arm.shoulder=lerp(this.arm.shoulder,t.shoulder,k);
+};
+SurveyAdapter.prototype.telemetry=function(){
+  var tm=BaseAdapter.prototype.telemetry.call(this);
+  tm.actuator="云台 "+this.pose+" · 回转 "+Math.round(this.arm.base*57.3)+"°";
   return tm;
 };
 
@@ -1745,6 +2017,7 @@ function buildScene(){
 
   carrierViews["R-01"]=buildR01(); scene.add(carrierViews["R-01"].group);
   carrierViews["R-02"]=buildR02(); scene.add(carrierViews["R-02"].group);
+  carrierViews["R-03"]=buildR01(); scene.add(carrierViews["R-03"].group);
 
   addEventListener("resize",function(){
     camera.aspect=innerWidth/innerHeight; camera.updateProjectionMatrix();
@@ -1924,6 +2197,7 @@ function switchCarrier(id){
     activeAdapter=adapters[id]; core.feedTelemetry();
     $("carrierA").classList.toggle("on",id==="R-01");
     $("carrierB").classList.toggle("on",id==="R-02");
+    $("carrierC").classList.toggle("on",id==="R-03");
     document.querySelectorAll("#poseRow button[data-pose]").forEach(function(x){
       x.classList.toggle("on",x.dataset.pose==="stow");
     });
@@ -1951,6 +2225,10 @@ function refreshUI(){
   se.className=core.estop?"badv":"okv";
   $("estopChip").classList.toggle("alert",core.estop);
   $("stBatt").textContent=tm.battery.toFixed(0)+"%";
+  var ls=core.leaseSnapshot();
+  $("stLease").textContent=core.pendingHandover
+    ? "交接中→"+core.pendingHandover.ownerId
+    : ls?ls.ownerId+"("+ls.sourceType+") · "+Math.ceil(ls.remainingMs/1000)+"s":"无主";
   $("stReject").textContent=core.lastRejection
     ? core.lastRejection.type+"："+core.lastRejection.reason : "无";
   /* V0.2 任务反馈：阶段 / 下一步 / 目标与实际 / 夹爪 / 持有 */
@@ -2019,6 +2297,7 @@ function wireUI(){
   };
   $("carrierA").onclick=function(){ switchCarrier("R-01"); };
   $("carrierB").onclick=function(){ switchCarrier("R-02"); };
+  $("carrierC").onclick=function(){ switchCarrier("R-03"); };
   $("viewChase").onclick=function(){ setView("chase"); };
   $("viewCockpit").onclick=function(){ setView("cockpit"); };
   document.querySelectorAll("#poseRow button[data-pose]").forEach(function(b){
@@ -2095,6 +2374,7 @@ function frame(){
     obs=obstacles.concat([{x:world.cube.x,z:world.cube.z,r:0.42}]);
   adapters["R-01"].step(dt,obs);
   adapters["R-02"].step(dt,obs);
+  adapters["R-03"].step(dt,obs);
   core.feedTelemetry();
   core.updateWorld(dt);
   if(cubeMesh && world){
@@ -2113,6 +2393,7 @@ function frame(){
   frame._wasContact=contactNow;
   syncCarrierView(adapters["R-01"],dt,t);
   syncCarrierView(adapters["R-02"],dt,t);
+  syncCarrierView(adapters["R-03"],dt,t);
   pulseLayer("ly-telemetry");
   var dust=scene.getObjectByName("dust");
   if(dust) dust.rotation.y=t*0.008;
@@ -2385,6 +2666,7 @@ function runSelfTests(render){
 buildScene();
 adapters["R-01"]=new WheeledAdapter();
 adapters["R-02"]=new SixWheelArmAdapter();
+adapters["R-03"]=new SurveyAdapter();
 core=new ControlCore(onCoreEvent);
 world=new ManipulationWorld();
 core.attachWorld(world);
@@ -2393,7 +2675,7 @@ core.attach(activeAdapter); core.feedTelemetry();
 $("carrierA").classList.remove("on"); $("carrierB").classList.add("on");
 wireUI(); refreshUI(); runSelfTests(false);
 window.__cockpit={core:core,adapters:adapters,Intent:Intent,ControlCore:ControlCore,
-  WheeledAdapter:WheeledAdapter,SixWheelArmAdapter:SixWheelArmAdapter,
+  WheeledAdapter:WheeledAdapter,SixWheelArmAdapter:SixWheelArmAdapter,SurveyAdapter:SurveyAdapter,
   ManipulationWorld:ManipulationWorld,world:world,
   switchCarrier:switchCarrier,handleInputLoss:handleInputLoss,runSelfTests:runSelfTests,
   getActive:function(){return activeAdapter;}};
