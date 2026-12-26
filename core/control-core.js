@@ -1,28 +1,33 @@
 'use strict';
 // ===== 标准功能标注（control-core.js：裁决层）=====
 // 对外标准方法（下划线开头的是内部实现，外面不要直接调）：
-//   接入交接：attach(载体) 首次接入 / switchTo(载体) 换载体 /
-//             attachWorld(world) 挂世界
+//   接入交接：attach(载体) 首次接入 / switchTo(载体) 换载体
+//   插件：    registerPlugin(插件) 注册业务插件 / disablePlugin(名) 禁用 /
+//             enablePlugin(名) 启用 / pluginSnapshot(名) 读插件状态快照
 //   发指令：  dispatchCommand(cmd) 正式入口 / dispatch(intent) 简易入口
-//   喂反馈：  onTelemetry(t) 遥测入口 / tick(now) 每帧看门狗 /
-//             updateWorld(dt) 更新世界
+//   喂反馈：  onTelemetry(t) 遥测入口 / tick(now) 每帧看门狗
 //   链路：    onDisconnect() 断连自动停 / onReconnect() 重连不自动恢复 /
 //             inputLost() 输入丢失自动停
 //   查状态：  canOperate() 能否动 / telemetryFresh() 遥测是否新鲜 /
 //             targetSpeed() 目标速度 / telemetry() 遥测汇总 /
 //             checkInvariants() 不变量自检 /
-//             armPending()、gripperPending() 执行器是否还在动 /
-//             gripperWorld() 夹爪位置 / cubeDistance() 到方块距离
-//   复位冻结：makeResetCommand() 造合法解锁指令 / resetTask() 重置任务 /
+//             armPending()、gripperPending() 执行器是否还在动
+//             endEffectorWorld() 末端执行器世界位置（通用运动学）
+//   复位冻结：makeResetCommand() 造合法解锁指令 /
 //             freezeActuators() 冻结全部执行器
 //   测试用：  injectFault(code, label) 注入故障
 // 裁决顺序：dispatchCommand 先裁决指令能不能进（校验/过期/去重/断连，
 //   急停走安全通道），_dispatch 再按状态机与载体能力裁决能不能执行。
 // 载体适配器标准接口：id、capabilities，以及 safeInitialize()、
 //   apply(cmd)、telemetry()、clearFault()、setFault()、
-//   resetManipulation()、freezeActuators()。
+//   resetActuators()、freezeActuators()、poseTarget(pose)。
+// V0.5 业务解耦：核心只留通用件（协议/仲裁/状态机/遥测门/停止复位/
+//   能力适配/执行器期限冻结/去重/停止记录不变量/通用执行器通道）。
+//   业务（对象、距离门槛、区域、任务计数判定）全部在 plugins/ 里，
+//   经 registerPlugin 注册指令；执行仍走核心裁决，插件只能读受控
+//   快照、提交执行请求，不能改状态机/租约/锁存/目标/遥测/去重。
 // Pure JS control core: no DOM/Three/WebXR. Adapter interface:
-// {id,capabilities:{maxSpeed,arm,armRate,poses,workspace,actuator,label},apply(cmd),telemetry(),safeInitialize(),setFault(),clearFault(),resetManipulation(),freezeActuators?(),x,z,heading,armActual,armTarget,gripper,gripperTarget,holding,halted,fault,sessionId,nowFn}
+// {id,capabilities:{maxSpeed,arm,armRate,poses,workspace,actuator,label},apply(cmd),telemetry(),safeInitialize(),setFault(),clearFault(),resetActuators(),freezeActuators?(),poseTarget?(pose),x,z,heading,armActual,armTarget,gripper,gripperTarget,holding,halted,fault,sessionId,nowFn}
 // Safety semantics (M01-M07 fixes):
 // - Latches (estop/fault) survive attach/switch/reconnect; only Reset clears.
 // - Stop/disconnect/timeout/estop freeze ALL actuators (chassis+arm+gripper),
@@ -63,7 +68,7 @@
 //   sessionId and an immutable frozen arm/gripper target snapshot taken
 //   at the stop request (after freeze for _stopAll). Feedback confirms
 //   only against that snapshot, never the mutable current target.
-//   Resuming motion (Move/SetArmTarget/SetArmPose/Gripper), task reset,
+//   Resuming motion (Move/SetArmTarget/SetArmPose/Gripper), plugin reset,
 //   or a session switch (Reset/Reconnect/carrier switch) supersedes any
 //   unconfirmed record; a later nonce sample cannot confirm it. Every
 //   valid explicit Stop creates its own record, stationary ones marked
@@ -73,12 +78,11 @@ const {ERR,command,fault,event,validateCommand,validateTelemetry}=require('./pro
 const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 const TELEMETRY_FRESH_MS=500, MOVE_TIMEOUT_MS=300, STOPPED_EPS=0.05;
 const SEEN_CAPACITY=4096, SEEN_RETENTION_MS=60000, STOP_HISTORY_MAX=64, DEADLINE_GRACE_MS=250;
-class World{constructor(){this.cubeStart={x:0,z:3};this.workZone={x:0,z:3,r:4.6};this.dropZone={x:0,z:-7,r:1.7};this.reset();}
- reset(){this.cube={x:0,y:0.3,z:3,held:false,falling:false};}}
 class ControlCore{
  constructor(opts={}){this.now=opts.now||(()=>Date.now());this.onEvent=opts.onEvent||(()=>{});
   this.state='OFFLINE';this.adapter=null;this.fault=null;this.estop=false;this.cmd={throttle:0,steer:0};
-  this.lastMoveAt=0;this.lastRejection=null;this.world=null;
+  this.lastMoveAt=0;this.lastRejection=null;
+  this.plugins=new Map();this.pluginActions=new Map(); // V0.5 插件宿主
   this.seen=new Map(); // id -> retainUntil (M06 lifecycle: TTL + capacity)
   this.estopSeen=new Map(); // R4 safety-channel replay log: EStop id -> retainUntil
   this.latchGeneration=0;this.resetNonce=null; // R5 current latch binding
@@ -99,10 +103,166 @@ class ControlCore{
   this.lease=null;this.pendingHandover=null;this.leaseGeneration=0;
   this.arbitrationEvents=[];this._arbClockHigh=-Infinity;
   this.handoverTimeoutMs=opts.handoverTimeoutMs??3000;
-  this.manualLeaseTtlMs=opts.manualLeaseTtlMs??600000;
-  this.resetTask();}
- resetTask(){this.task={complete:false,startedAt:0,finishedMs:0,graspAttempts:0,emptyGrasps:0,farRejects:0,releases:0,forcedResets:0,lastPlacement:null};}
- attachWorld(w){this.world=w;}
+  this.manualLeaseTtlMs=opts.manualLeaseTtlMs??600000;}
+ // ===== V0.5 插件宿主（通用件）=====
+ // 插件形状：{name, actions:{动作名:{validate(params)->{ok,reason?},
+ //   execute(ctx,params,cmd)->{ok,code,detail}}}, requires?(capabilities)->bool,
+ //   snapshot?(), onEvent?(type,ctx), onTick?(ctx)}
+ // 插件只能读受控快照、提交执行请求；ctx 不暴露核心/适配器本体，
+ // 改状态机/租约/锁存/目标/遥测/去重无入口。执行仍经核心裁决：
+ // 业务指令与普通指令同走租约门/状态机/遥测门/去重/断连门。
+ registerPlugin(plugin){
+  if(!plugin||typeof plugin.name!=='string'||!plugin.name||
+     !plugin.actions||typeof plugin.actions!=='object')
+   return{ok:false,code:ERR.INVALID,reason:'plugin needs name + actions'};
+  if(this.plugins.has(plugin.name))
+   return{ok:false,code:ERR.INVALID,reason:'plugin already registered '+plugin.name};
+  const CORE_ACTIONS=['Enable','Disable','Stop','EStop','Reset','Move',
+   'SetArmPose','SetArmTarget','AcquireControl','RenewControl','ReleaseControl'];
+  for(const action of Object.keys(plugin.actions)){
+   if(CORE_ACTIONS.includes(action)||this.pluginActions.has(action))
+    return{ok:false,code:ERR.INVALID,reason:'action collision '+action};
+   const def=plugin.actions[action];
+   if(!def||typeof def.execute!=='function')
+    return{ok:false,code:ERR.INVALID,reason:'action '+action+' needs execute()'};}
+  // 能力不符不加载：如无臂载体不加载需要臂的插件（AC07）。
+  if(typeof plugin.requires==='function'&&this.adapter&&
+     !plugin.requires(this.adapter.capabilities))
+   return{ok:false,code:ERR.UNSUPPORTED,
+    reason:'carrier capability does not satisfy plugin '+plugin.name};
+  const entry={plugin,enabled:true};
+  this.plugins.set(plugin.name,entry);
+  for(const action of Object.keys(plugin.actions))
+   this.pluginActions.set(action,entry);
+  this._pluginHook(entry,'registered');
+  return{ok:true,code:0,detail:'plugin registered '+plugin.name};}
+ disablePlugin(name){
+  const entry=this.plugins.get(name);
+  if(!entry)return{ok:false,code:ERR.UNSUPPORTED,reason:'unknown plugin '+name};
+  if(entry.enabled){entry.enabled=false;
+   // 禁用不留执行中业务目标：冻结执行器于实际、底盘归零。
+   this._stopAll('plugin-disabled');
+   if(this.state==='ACTIVE')this.state='READY';
+   this._pluginHook(entry,'disabled');}
+  return{ok:true,code:0,detail:'plugin disabled '+name};}
+ enablePlugin(name){
+  const entry=this.plugins.get(name);
+  if(!entry)return{ok:false,code:ERR.UNSUPPORTED,reason:'unknown plugin '+name};
+  if(typeof entry.plugin.requires==='function'&&this.adapter&&
+     !entry.plugin.requires(this.adapter.capabilities))
+   return{ok:false,code:ERR.UNSUPPORTED,
+    reason:'carrier capability does not satisfy plugin '+name};
+  entry.enabled=true;entry.capabilityDisabled=false;this._pluginHook(entry,'enabled');
+  return{ok:true,code:0,detail:'plugin enabled '+name};}
+ pluginSnapshot(name){const entry=this.plugins.get(name);
+  if(!entry)return null;
+  let snap=null;
+  try{snap=typeof entry.plugin.snapshot==='function'?entry.plugin.snapshot():null;}
+  catch(e){snap={error:String(e&&e.message||e)};}
+  return{name,enabled:entry.enabled,snapshot:snap};}
+ // 受控只读快照：深拷贝 + 冻结，插件改不动核心/载体状态。
+ _pluginSnapshot(){
+  const a=this.adapter;
+  const snap={now:this.now(),state:this.state,connected:this.connected,
+   estop:this.estop,fault:!!this.fault,canOperate:this.canOperate(),
+   telemetryFresh:this.telemetryFresh(),
+   leaseOwner:this.lease?this.lease.ownerId:null,
+   carrier:a?{id:a.id,capabilities:JSON.parse(JSON.stringify(a.capabilities)),
+    x:a.x,z:a.z,heading:a.heading,actualSpeed:this._adapterSpeed(),
+    armActual:a.armActual?{...a.armActual}:null,
+    armTarget:a.armTarget?{...a.armTarget}:null,
+    gripper:a.gripper,gripperTarget:a.gripperTarget,
+    holding:!!a.holding}:null,
+   endEffector:this.endEffectorWorld(),
+   armPending:this.armPending(),gripperPending:this.gripperPending()};
+  return Object.freeze(snap);}
+ // 通用执行器通道：插件提交请求，核心裁决后才落到载体。
+ _pluginCtx(cmd){
+  const core=this;
+  return Object.freeze({
+   now:core.now(),
+   snapshot:()=>core._pluginSnapshot(),
+   ok:(detail,code=0)=>({ok:true,code,detail}),
+   reject:(code,reason)=>({ok:false,code,reason}),
+   // 夹爪开合等通用执行器目标：状态机+能力+遥测门+独立期限。
+   requestActuator(req){
+    const a=core.adapter;
+    if(!core.canOperate())
+     return{ok:false,code:ERR.ILLEGAL_STATE,reason:'actuator frozen in '+core.state};
+    if(!req||req.channel!=='gripper')
+     return{ok:false,code:ERR.UNSUPPORTED,reason:'unknown actuator channel'};
+    if(!a.capabilities.arm||a.capabilities.gripper===false)
+     return{ok:false,code:ERR.UNSUPPORTED,reason:a.id+' no gripper'};
+    if(typeof req.target!=='number'||!(req.target>=0&&req.target<=1))
+     return{ok:false,code:ERR.INVALID,reason:'gripper target in [0,1]'};
+    const r=core._requireTelemetry(cmd||{action:'PluginActuator'});
+    if(r)return r;
+    a.gripperTarget=req.target;core.gripperDeadline=core.now()+1500;
+    core._noteMotionResumed('Gripper');
+    return{ok:true,code:0,detail:'gripper target '+req.target};},
+   // 载体负载持有标志（业务判定在插件，落位经核心）。
+   requestHolding(held){
+    const a=core.adapter;
+    if(!a||!a.capabilities.arm)
+     return{ok:false,code:ERR.UNSUPPORTED,reason:'no arm carrier'};
+    a.holding=!!held;return{ok:true,code:0,detail:'holding='+!!held};},
+   // 安全停止请求（任务强制重置等）：核心执行 stopAll+冻结。
+   requestSafetyStop(reason){
+    core._stopAll(reason||'plugin-stop');
+    core._supersedeStopConfirmations('plugin-reset');
+    if(core.state==='ACTIVE')core.state='READY';
+    return{ok:true,code:0,detail:'stopped'};},
+   // 执行器复位请求（目标回初始、持有清除），经核心落位。
+   requestActuatorReset(opts={}){
+    const a=core.adapter;
+    if(a&&typeof a.resetActuators==='function')a.resetActuators();
+    if(opts.freeze)core.freezeActuators();
+    else{core.armDeadline=0;core.gripperDeadline=0;}
+    return{ok:true,code:0,detail:'actuators reset'};},
+   supersedeStopConfirmations(reason){
+    core._supersedeStopConfirmations(reason||'plugin-reset');
+    return{ok:true,code:0,detail:'stop confirmations superseded'};},
+  });}
+ _pluginHook(entry,type){
+  if(!entry.enabled&&type!=='disabled')return;
+  try{if(typeof entry.plugin.onEvent==='function')
+   entry.plugin.onEvent(type,this._pluginCtx(null));}
+  catch(e){this._pluginFault(entry,e);}}
+ updatePlugins(dtMs){for(const entry of this.plugins.values()){
+   if(!entry.enabled||typeof entry.plugin.onTick!=='function')continue;
+   try{entry.plugin.onTick(this._pluginCtx(null),dtMs/1000);}
+   catch(e){this._pluginFault(entry,e);}}}
+ _notifyPlugins(type){for(const entry of this.plugins.values())
+  this._pluginHook(entry,type);}
+ // 插件异常：禁用该插件 + 安全停止，核心 Stop/EStop 不受影响（AC09）。
+ _pluginFault(entry,e){
+  entry.enabled=false;
+  this.lastRejection={type:'Plugin:'+entry.plugin.name,code:ERR.PLUGIN_ERROR,
+   reason:'plugin fault, disabled: '+(e&&e.message||e),at:this.now()};
+  this._stopAll('plugin-error');
+  if(this.state==='ACTIVE')this.state='READY';}
+ _dispatchPlugin(entry,cmd){
+  if(!entry.enabled)
+   return this.reject(cmd,entry.capabilityDisabled?ERR.UNSUPPORTED:ERR.PLUGIN_DISABLED,
+    entry.capabilityDisabled
+     ?'carrier capability does not satisfy plugin '+entry.plugin.name
+     :'plugin disabled '+entry.plugin.name);
+  const def=entry.plugin.actions[cmd.action];
+  try{
+   if(typeof def.validate==='function'){
+    const v=def.validate(cmd.params);
+    if(!v||!v.ok)return this.reject(cmd,(v&&v.code)||ERR.INVALID,
+     (v&&v.reason)||'plugin params invalid');}
+   const res=def.execute(this._pluginCtx(cmd),cmd.params,cmd);
+   if(!res||typeof res.ok!=='boolean')
+    throw new Error('plugin action returned no result');
+   if(res.ok)this.onEvent(event('accepted',cmd.id,res.detail));
+   else this.lastRejection={type:cmd.action,code:res.code,
+    reason:res.reason||res.detail,at:this.now()};
+   return res;
+  }catch(e){this._pluginFault(entry,e);
+   return this.reject(cmd,ERR.PLUGIN_ERROR,
+    'plugin fault, disabled, carrier stopped: '+(e&&e.message||e));}}
  // ===== V0.4 控制权仲裁 =====
  // 仲裁时钟高水位：回拨不延长租期、已到期不复活。
  _arbNow(now=this.now()){if(now>this._arbClockHigh)this._arbClockHigh=now;return this._arbClockHigh;}
@@ -291,6 +451,15 @@ class ControlCore{
   this.lastTelemetrySampleAgeMs=null;}
  // M01: attach is first-init only. Once initialized it is a carrier switch and
  // goes through switchTo rules; it NEVER clears estop/fault latches.
+ _enforcePluginCapabilities(){
+  if(!this.adapter)return;
+  for(const entry of[...this.plugins.values()]){
+   if(typeof entry.plugin.requires!=='function')continue;
+   if(entry.enabled&&!entry.plugin.requires(this.adapter.capabilities)){
+    entry.capabilityDisabled=true;this.disablePlugin(entry.plugin.name);}
+   else if(!entry.enabled&&entry.capabilityDisabled&&
+      entry.plugin.requires(this.adapter.capabilities))
+    this.enablePlugin(entry.plugin.name);}}
  attach(a){const cmd=command('Attach',{},this.now());
   if(!a||!a.id)return this.reject(cmd,ERR.UNSUPPORTED,'no carrier');
   if(this._initialized)return this.switchTo(a);
@@ -302,6 +471,7 @@ class ControlCore{
   else this.state='OFFLINE';
   // 本地手动通道初始租约（页面操作者）；锁存时不授予。
   if(this.state==='OFFLINE')this._grantLease('local-manual',this.manualLeaseTtlMs,this._arbNow(),'attach');
+  this._enforcePluginCapabilities();this._notifyPlugins('attached');
   return this.ok(cmd,'attached '+a.id+' state='+this.state);}
  canOperate(){return this.state==='READY'||this.state==='ACTIVE';}
  targetSpeed(){return this.canOperate()?this.cmd.throttle*(this.adapter?this.adapter.capabilities.maxSpeed:0):0;}
@@ -415,9 +585,9 @@ class ControlCore{
   return armOk&&gripOk;}
  _checkActualStop(now,sample=null){const a=this.adapter;
   for(const r of this.stopHistory){
-   // Terminal lifecycle: motion resumed / session ended / task reset
+   // Terminal lifecycle: motion resumed / session ended / plugin reset
    // after this stop -- no later actual/feedback update may revive it.
-   if(r.supersededBy&&(/^(motion-resumed:|session-ended|task-reset)/
+   if(r.supersededBy&&(/^(motion-resumed:|session-ended|plugin-reset)/
        .test(r.supersededBy)))continue;
    if(r.actualStoppedAt!==null&&r.feedbackConfirmedAt!==null)continue;
    const sameBinding=!!a&&r.carrierId===a.id&&r.sessionId===this.sessionId;
@@ -484,8 +654,23 @@ class ControlCore{
   for(const[id,e]of this.executedIds)if(e.retainUntil<now)this.executedIds.delete(id);}
  dispatchCommand(cmd){
   const nowRaw=this.now();
-  const v=validateCommand(cmd,nowRaw);
+  const v=validateCommand(cmd,nowRaw,new Set(this.pluginActions.keys()));
   if(!v.ok)return this.reject(isObjCmd(cmd)?cmd:{},v.code,v.reason);
+  // 插件参数校验与协议校验同层：非法/禁用不消费 commandId（M06）。
+  const pluginEntry0=this.pluginActions.get(cmd.action);
+  if(pluginEntry0){
+   if(!pluginEntry0.enabled)
+    return this.reject(cmd,pluginEntry0.capabilityDisabled?ERR.UNSUPPORTED:ERR.PLUGIN_DISABLED,
+     pluginEntry0.capabilityDisabled
+      ?'carrier capability does not satisfy plugin '+pluginEntry0.plugin.name
+      :'plugin disabled '+pluginEntry0.plugin.name);
+   const def0=pluginEntry0.plugin.actions[cmd.action];
+   if(typeof def0.validate==='function'){
+    let pv;try{pv=def0.validate(cmd.params);}
+    catch(e){this._pluginFault(pluginEntry0,e);
+     return this.reject(cmd,ERR.PLUGIN_ERROR,'plugin validate fault, disabled');}
+    if(!pv||!pv.ok)return this.reject(cmd,(pv&&pv.code)||ERR.INVALID,
+     (pv&&pv.reason)||'plugin params invalid');}}
   // V0.4 入口先推进仲裁（到期回收/交接授予或超时），不只靠 tick。
   // 到期边界：凭证匹配的续租/指令在 expiresAt 时刻报 LEASE_EXPIRED。
   const effNow=this._arbNow(nowRaw);
@@ -560,13 +745,15 @@ class ControlCore{
    return this.reject(cmd,ERR.NO_TELEMETRY,'no fresh valid telemetry, motion refused');return null;}
  _dispatch(type,p,cmd){
   const s=this.state,a=this.adapter;
+  const pluginEntry=this.pluginActions.get(type);
+  if(pluginEntry)return this._dispatchPlugin(pluginEntry,cmd);
   switch(type){
    case 'Enable':
     if(!a)return this.reject(cmd,ERR.ILLEGAL_STATE,'no carrier attached');
     if(s==='STOPPED'||this.estop)return this.reject(cmd,ERR.LATCHED,'estop latched');
     if(s==='FAULT'||this.fault)return this.reject(cmd,ERR.LATCHED,'fault latched');
     if(s!=='OFFLINE')return this.reject(cmd,ERR.ILLEGAL_STATE,'Enable only OFFLINE->READY');
-    this.state='READY';this._zero();if(!this.task.startedAt)this.task.startedAt=this.now();return this.ok(cmd,'READY');
+    this.state='READY';this._zero();this._notifyPlugins('enabled');return this.ok(cmd,'READY');
    case 'Disable':
     if(s==='STOPPED'||s==='FAULT')return this.reject(cmd,ERR.LATCHED,'latched, no bypass');
     if(s==='OFFLINE')return this.reject(cmd,ERR.ILLEGAL_STATE,'already OFFLINE');
@@ -582,7 +769,7 @@ class ControlCore{
     if(s==='STOPPED')return this.reject(cmd,ERR.LATCHED,'already latched');
     this._cancelPending('estop',this._arbNow());
     this._revokeLease('estop',this._arbNow(),false);
-    this.estop=true;this.state='STOPPED';this._mintLatch();this._stopAll('estop');if(a)a.halted=true;
+    this.estop=true;this.state='STOPPED';this._mintLatch();this._stopAll('estop');if(a)a.halted=true;this._notifyPlugins('estop');
     return this.ok(cmd,'STOPPED latched, all actuators frozen, holding preserved');
    case 'Reset':
     if(s!=='FAULT'&&s!=='STOPPED')return this.reject(cmd,ERR.ILLEGAL_STATE,'nothing latched');
@@ -594,7 +781,7 @@ class ControlCore{
     if(a){a.clearFault();a.halted=false;}this.fault=null;this.estop=false;this.resetNonce=null;
     // Reset 不自动授权：租约已在锁存时撤销，此处不授予。
     this._cancelPending('reset',this._arbNow());this._revokeLease('reset',this._arbNow(),false);
-    this._stopAll('reset');this.state='OFFLINE';this._newSession(a,'session-ended:reset');
+    this._stopAll('reset');this.state='OFFLINE';this._newSession(a,'session-ended:reset');this._notifyPlugins('reset');
     return this.ok(cmd,'OFFLINE, re-Enable + fresh telemetry required');
    case 'Move':{
     if(!this.canOperate())return this.reject(cmd,ERR.ILLEGAL_STATE,'Move rejected in '+s);
@@ -609,7 +796,8 @@ class ControlCore{
     const cap=a.capabilities;
     if(!cap.poses.includes(p.pose))return this.reject(cmd,ERR.UNSUPPORTED,a.id+' unsupported pose '+p.pose);
     {const r=this._requireTelemetry(cmd);if(r)return r;}
-    if(cap.arm){const preset={stow:{reach:1.2,height:2.3,lateral:0},cruise:{reach:1.5,height:1.9,lateral:0},reach:{reach:2.3,height:1.2,lateral:0},grab:{reach:2.0,height:0.45,lateral:0}}[p.pose];
+    if(cap.arm){const preset=typeof a.poseTarget==='function'?a.poseTarget(p.pose):null;
+      if(!preset)return this.reject(cmd,ERR.UNSUPPORTED,a.id+' no pose target '+p.pose);
       return this._dispatch('SetArmTarget',{target:preset},cmd);}
     if(a.setArmPose)a.setArmPose(p.pose);this._noteMotionResumed('SetArmPose');return this.ok(cmd,'pose');}
    case 'SetArmTarget':{
@@ -626,66 +814,14 @@ class ControlCore{
     this.armDeadline=this.now()+dist/rate*1000+1500;
     this._noteMotionResumed('SetArmTarget');
     return this.ok(cmd,'arm target');}
-   case 'Gripper':{const gr=this._gripper(p.action,cmd);
-    if(gr.ok)this._noteMotionResumed('Gripper');return gr;}
-   case 'ResetTask':{
-    if(p.force)return this.reject(cmd,ERR.ILLEGAL_STATE,'force reset must use ForceResetTask confirm:true');
-    if(s==='STOPPED'||s==='FAULT')return this.reject(cmd,ERR.LATCHED,'latched');
-    if(a&&a.holding)return this.reject(cmd,ERR.ILLEGAL_STATE,'holding, ResetTask refused');
-    if(this.world&&this.world.cube.held)return this.reject(cmd,ERR.ILLEGAL_STATE,'cube held, ResetTask refused');
-    if(this.armPending())return this.reject(cmd,ERR.ILLEGAL_STATE,'arm/gripper moving, ResetTask refused');
-    if(a&&Math.abs(a.telemetry().actualSpeed)>0.15)return this.reject(cmd,ERR.ILLEGAL_STATE,'not stopped');
-    this._supersedeStopConfirmations('task-reset');
-    if(this.world)this.world.reset();if(a)a.resetManipulation();this.resetTask();return this.ok(cmd,'task reset');}
-   case 'ForceResetTask':{
-    // Independent explicit path (confirm:true validated in protocol).
-    if(s==='STOPPED'||s==='FAULT')return this.reject(cmd,ERR.LATCHED,'latched, force reset refused');
-    this._stopAll('force-reset');
-    this._supersedeStopConfirmations('task-reset');
-    if(this.world)this.world.reset();if(a)a.resetManipulation();this.freezeActuators();
-    const forced=this.task.forcedResets+1;this.resetTask();this.task.forcedResets=forced;
-    return this.ok(cmd,'force task reset (explicit)');}
   }
   return this.reject(cmd,ERR.UNSUPPORTED,'unknown action '+type);
  }
- gripperWorld(){const a=this.adapter;if(!a||!a.armActual)return null;
+ // 通用末端运动学：载体位姿 + 臂实际（reach/height/lateral）-> 世界位置。
+ // 业务对象距离判定在插件里用快照算，核心不认识对象。
+ endEffectorWorld(){const a=this.adapter;if(!a||!a.armActual)return null;
   const fx=Math.sin(a.heading),fz=Math.cos(a.heading),rx=Math.cos(a.heading),rz=-Math.sin(a.heading);
   return{x:a.x+fx*a.armActual.reach+rx*a.armActual.lateral,y:a.armActual.height,z:a.z+fz*a.armActual.reach+rz*a.armActual.lateral};}
- cubeDistance(){if(!this.world)return Infinity;const g=this.gripperWorld();if(!g)return Infinity;const c=this.world.cube;
-  return Math.hypot(g.x-c.x,g.y-c.y,g.z-c.z);}
- _gripper(action,cmd){const a=this.adapter;
-  if(!this.canOperate())return this.reject(cmd,ERR.ILLEGAL_STATE,'gripper frozen in '+this.state);
-  if(!a.capabilities.arm||a.capabilities.gripper===false)return this.reject(cmd,ERR.UNSUPPORTED,a.id+' no gripper');
-  {const r=this._requireTelemetry(cmd);if(r)return r;}
-  const speed=Math.abs(a.telemetry().actualSpeed);
-  if(action==='close'){
-   if(a.holding)return this.reject(cmd,ERR.ILLEGAL_STATE,'already holding');
-   if(a.gripperTarget>0.5)return this.reject(cmd,ERR.ILLEGAL_STATE,'gripper already closed empty');
-   if(speed>0.3)return this.reject(cmd,ERR.ILLEGAL_STATE,'no grasp while moving');
-   if(!this.world)return this.reject(cmd,ERR.ILLEGAL_STATE,'no world');
-   const d=this.cubeDistance();
-   if(d>1.0){this.task.farRejects++;return this.reject(cmd,ERR.FAR_GRASP,'far grasp '+d.toFixed(2)+'m >1.00, gripper stays open');}
-   this.task.graspAttempts++;a.gripperTarget=1;this.gripperDeadline=this.now()+1500;
-   if(d<=0.6){a.holding=true;this.world.cube.held=true;this.world.cube.falling=false;return this.ok(cmd,'grasped d='+d.toFixed(2));}
-   a.holding=false;this.task.emptyGrasps++;return{ok:true,code:ERR.EMPTY_GRASP,detail:'empty grasp d='+d.toFixed(2)+' holding=false'};
-  }
-  if(action==='open'){
-   if(a.gripperTarget<0.5&&!a.holding)return this.reject(cmd,ERR.ILLEGAL_STATE,'nothing to release');
-   if(a.holding&&speed>0.5)return this.reject(cmd,ERR.ILLEGAL_STATE,'no release while moving');
-   a.gripperTarget=0;this.gripperDeadline=this.now()+1500;
-   if(a.holding){a.holding=false;const c=this.world.cube;c.held=false;c.falling=true;this.task.releases++;
-    const dz=this.world.dropZone,pd=Math.hypot(c.x-dz.x,c.z-dz.z);
-    this.task.lastPlacement={dist:pd,inside:pd<=dz.r};
-    if(pd<=dz.r){this.task.complete=true;this.task.finishedMs=this.task.startedAt?this.now()-this.task.startedAt:0;
-      return this.ok(cmd,'placement PASS dist='+pd.toFixed(2));}
-    return{ok:true,code:0,detail:'placement FAIL dist='+pd.toFixed(2)};}
-   return this.ok(cmd,'gripper opened empty');
-  }
-  return this.reject(cmd,ERR.UNSUPPORTED,'unknown gripper action');
- }
- updateWorld(dt){if(!this.world)return;const c=this.world.cube,a=this.adapter;
-  if(c.held&&a&&a.holding){const g=this.gripperWorld();if(g){c.x=g.x;c.z=g.z;c.y=Math.max(0.3,g.y-0.18);}}
-  else if(c.falling){c.y-=4.5*dt;if(c.y<=0.3){c.y=0.3;c.falling=false;}}}
  switchTo(next){const cmd=command('SwitchCarrier',{},this.now());
   this._advanceArbitration();this._cancelPending('carrier-switch',this._arbNow());
   if(!next||!next.id)return this.reject(cmd,ERR.UNSUPPORTED,'no carrier');
@@ -716,6 +852,7 @@ class ControlCore{
   if(next.fault){this.fault=fault(next.fault,'carrier fault');this.state='FAULT';this._mintLatch();}
   else if(this.estop){this.state='STOPPED';next.halted=true;}
   else this.state='OFFLINE';
+  this._enforcePluginCapabilities();this._notifyPlugins('carrier-switch');
   return this.ok(cmd,'switched to '+next.id+' state='+this.state);}
  inputLost(src){this._stopAll('input-lost');this.lastMoveAt=0;
   if(this.state==='ACTIVE')this.state='READY';return true;}
@@ -730,13 +867,14 @@ class ControlCore{
   this._cancelPending('disconnect',this._arbNow());
   this._revokeLease('disconnect',this._arbNow(),false);
   this._stopAll('disconnect');
-  if(this.state==='ACTIVE')this.state='READY';}
+  if(this.state==='ACTIVE')this.state='READY';this._notifyPlugins('disconnect');}
  onReconnect(){this.connected=true;this._cancelPending('reconnect',this._arbNow());
   this._revokeLease('reconnect',this._arbNow(),false);
   this._stopAll('reconnect');this._newSession(this.adapter,'session-ended:reconnect');
   if(this.estop)this.state='STOPPED';
   else if(this.fault)this.state='FAULT';
-  else if(this.state==='ACTIVE')this.state='READY';}
+  else if(this.state==='ACTIVE')this.state='READY';
+  this._notifyPlugins('reconnect');}
  // M03/M04/M06: only valid telemetry for current carrier+session, monotonic
  // seq, establishes the feedback condition for motion.
  onTelemetry(t){
@@ -797,12 +935,12 @@ class ControlCore{
    breaches.push('actuator-overdue:arm');
   if(this.gripperDeadline&&now>this.gripperDeadline+DEADLINE_GRACE_MS&&this.gripperPending())
    breaches.push('actuator-overdue:gripper');
-  if(a&&this.world){
-   if(!!a.holding!==!!this.world.cube.held)breaches.push('holding-world-mismatch');
-   if(a.holding&&this.world.cube.falling)breaches.push('holding-world-falling');
-   // Note: holding with gripperTarget<0.5 is legitimate after a freeze
-   // (target:=actual mid-close, holding preserved), so not a breach.
-  }
+  // 插件可贡献业务不变量（只读快照判定），核心统一计数与安全停止。
+  for(const entry of this.plugins.values()){
+   if(!entry.enabled||typeof entry.plugin.invariantBreaches!=='function')continue;
+   try{for(const b of entry.plugin.invariantBreaches(this._pluginSnapshot()))
+    if(typeof b==='string')breaches.push(b);}
+   catch(e){breaches.push('plugin-invariant-error:'+entry.plugin.name);}}
   let fresh=0;
   for(const b of breaches)if(!this._invariantActive.has(b)){fresh++;this._invariantActive.add(b);
    this.invariantBreachLog.push({breach:b,at:now});
@@ -834,6 +972,9 @@ class ControlCore{
   if(this.canOperate()&&this.gripperDeadline&&now>this.gripperDeadline&&this.gripperPending()){
    this.freezeGripper();this.lastRejection={type:'Gripper',code:ERR.EXPIRED,
     reason:'gripper goal deadline exceeded, gripper frozen at actual',at:now};}
+  // 插件每帧更新（自己状态，如业务世界物理）；异常只禁用该插件。
+  const dtSec=this._lastTickNow===undefined?0:Math.max(0,(now-this._lastTickNow)/1000);
+  this._lastTickNow=now;this.updatePlugins(dtSec*1000);
   this._checkActualStop(now);
  }
  telemetry(){const a=this.adapter;const t=a?a.telemetry():{};
@@ -851,4 +992,4 @@ class ControlCore{
    lastRejection:this.lastRejection};}
 }
 function isObjCmd(c){return c!==null&&typeof c==='object'&&!Array.isArray(c);}
-module.exports={ControlCore,World,clamp,TELEMETRY_FRESH_MS,MOVE_TIMEOUT_MS,SEEN_CAPACITY,SEEN_RETENTION_MS,STOP_HISTORY_MAX,DEADLINE_GRACE_MS};
+module.exports={ControlCore,clamp,TELEMETRY_FRESH_MS,MOVE_TIMEOUT_MS,SEEN_CAPACITY,SEEN_RETENTION_MS,STOP_HISTORY_MAX,DEADLINE_GRACE_MS};

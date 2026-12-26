@@ -8,10 +8,11 @@
 //   event(type, commandId, detail)           造事件消息
 //   validateCommand(cmd, now)                校验指令结构与参数
 //   validateTelemetry(t, ctx)                校验遥测与样本新鲜度
-// 标准指令共 11 条，见下方 ACTIONS：Enable 使能 / Disable 失能 /
+// 核心标准指令见下方 ACTIONS：Enable 使能 / Disable 失能 /
 //   Stop 停止 / EStop 急停锁存 / Reset 解锁复位 / Move 移动 /
 //   SetArmPose 机械臂姿态 / SetArmTarget 机械臂目标点 /
-//   Gripper 夹爪开合 / ResetTask 任务重置 / ForceResetTask 强制重置。
+//   AcquireControl/RenewControl/ReleaseControl 控制权仲裁。
+// V0.5 业务指令不在本层：由插件注册，核心只校验信封结构。
 // 本层只查结构；过期与去重的真正执行在 control-core 的
 //   dispatchCommand，不在本文件。
 // Unified protocol: units m, m/s, ms; version 3.
@@ -27,11 +28,13 @@
 // than the anchor) makes telemetry not fresh: fail closed.
 const VERSION=3;
 const TELEMETRY_MAX_AGE_MS=500;
-const ERR={OK:0,EXPIRED:1001,DUPLICATE:1002,UNSUPPORTED:1003,ILLEGAL_STATE:1004,LATCHED:1005,OUT_OF_WORKSPACE:1006,FAR_GRASP:1007,EMPTY_GRASP:1008,DISCONNECTED:1009,STALE_TELEMETRY:1010,INVALID:1011,NO_TELEMETRY:1012,DEDUP_FULL:1013,
+const ERR={OK:0,EXPIRED:1001,DUPLICATE:1002,UNSUPPORTED:1003,ILLEGAL_STATE:1004,LATCHED:1005,OUT_OF_WORKSPACE:1006,DISCONNECTED:1009,STALE_TELEMETRY:1010,INVALID:1011,NO_TELEMETRY:1012,DEDUP_FULL:1013,PLUGIN_DISABLED:1022,PLUGIN_ERROR:1023,
  // V0.4 控制权仲裁拒绝码（学习标注：拒绝原因可机读，不只看文本）
  NO_LEASE:1014,NOT_OWNER:1015,LEASE_EXPIRED:1016,LEASE_STALE:1017,
  PRIORITY:1018,HANDOVER_PENDING:1019,UNKNOWN_SOURCE:1020,ALREADY_OWNER:1021};
-const ACTIONS=new Set(['Enable','Disable','Stop','EStop','Reset','Move','SetArmPose','SetArmTarget','Gripper','ResetTask','ForceResetTask','AcquireControl','RenewControl','ReleaseControl']);
+// V0.5: core actions only. Business actions are registered by plugins
+// and passed in via validateCommand's pluginActions argument.
+const ACTIONS=new Set(['Enable','Disable','Stop','EStop','Reset','Move','SetArmPose','SetArmTarget','AcquireControl','RenewControl','ReleaseControl']);
 const MAX_TTL_MS=60000, CLOCK_SKEW_MS=1000;
 let _id=0;
 function command(action,params={},now=0,ttlMs=300,id){return{kind:'Command',version:VERSION,id:id??('cmd-'+(++_id)),action,params,issuedAt:now,expiry:now+ttlMs};}
@@ -45,13 +48,14 @@ function bad(reason){return{ok:false,code:ERR.INVALID,reason};}
 // Returns {ok:true} or {ok:false,code,reason}. Expiry staleness is NOT checked
 // here (core handles it, EStop only exempt -- Reset is NOT expiry-exempt);
 // structural expiry sanity is.
-function validateCommand(cmd,now){
+function validateCommand(cmd,now,pluginActions){
  if(!isObj(cmd))return bad('command not an object');
  if(cmd.kind!=='Command')return bad('kind must be Command');
  if(cmd.version!==VERSION)return bad('unsupported protocol version '+cmd.version);
  if(typeof cmd.id!=='string'||!cmd.id||cmd.id.length>128)return bad('command id must be non-empty string <=128');
  if(typeof cmd.action!=='string'||!cmd.action)return bad('action must be non-empty string');
- if(!ACTIONS.has(cmd.action))return{ok:false,code:ERR.UNSUPPORTED,reason:'unknown action '+cmd.action};
+ const isPluginAction=!!pluginActions&&(typeof pluginActions.has==='function'?pluginActions.has(cmd.action):!!pluginActions[cmd.action]);
+ if(!ACTIONS.has(cmd.action)&&!isPluginAction)return{ok:false,code:ERR.UNSUPPORTED,reason:'unknown action '+cmd.action};
  if(!isObj(cmd.params))return bad('params must be an object');
  // V0.4 来源信封（可选）：ownerId 必填字符串；leaseId/generation 为
  // 租约凭证。sourceType/priority 若出现只作一致性检查，绝不采信
@@ -90,12 +94,6 @@ function validateCommand(cmd,now){
   case 'SetArmPose':
    if(typeof p.pose!=='string'||!p.pose||p.pose.length>32)return bad('pose must be non-empty string');
    break;
-  case 'Gripper':
-   if(p.action!=='close'&&p.action!=='open')return bad('gripper action must be close|open');
-   break;
-  case 'ResetTask':
-   if(p.force!==undefined&&typeof p.force!=='boolean')return bad('force must be boolean');
-   break;
   case 'Reset':
    // R5 latch binding fields: types checked here; core requires
    // confirm:true + current latchGen + current resetNonce to clear.
@@ -104,9 +102,6 @@ function validateCommand(cmd,now){
    if(p.resetNonce!==undefined&&p.resetNonce!==null&&
       (typeof p.resetNonce!=='string'||!p.resetNonce||p.resetNonce.length>128))
     return bad('resetNonce must be non-empty string <=128 or null');
-   break;
-  case 'ForceResetTask':
-   if(p.confirm!==true)return bad('ForceResetTask requires confirm:true');
    break;
   case 'AcquireControl':
    if(typeof p.ownerId!=='string'||!p.ownerId||p.ownerId.length>64)

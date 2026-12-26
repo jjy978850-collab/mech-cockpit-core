@@ -1,9 +1,11 @@
 'use strict';
 const fs=require('fs'),path=require('path'),crypto=require('crypto');
 const coreModule=require('../core/control-core');
-const {ControlCore,World}=coreModule;
+const {ControlCore}=coreModule;
 const P=require('../core/protocol');
 const {SimCarrier,surveyCarrier}=require('../sim/simulator');
+const {installTransportPlugins}=require('../plugins/compose');
+const {ERR:MANIP_ERR}=require('../plugins/manipulation');
 const {loadPageAdapters,WebPageCarrier}=require('./web-adapter');
 let pass=0,fail=0;const rows=[];
 // M10 round2: violations come ONLY from cores' independent invariant
@@ -16,8 +18,10 @@ function check(ac,name,cond,detail='',env='node'){rows.push({ac,name,ok:!!cond,d
 function rig(carrier){
  let now=0;const core=new ControlCore({now:()=>now});allCores.push(core);
  const sim=carrier||new SimCarrier('R-02');
- const world=new World();core.attachWorld(world);core.attach(sim);
- const api={core,sim,world,get now(){return now;},
+ core.attach(sim);const plugins=installTransportPlugins(core);
+ const world=plugins.world;
+ const api={core,sim,world,plugins,get task(){return plugins.transport.state;},
+  cubeDistance:()=>plugins.cubeDistance(),get now(){return now;},
   send:(a,p={},ttl=1000,id)=>{const t0=process.hrtime.bigint();
     // V0.4: rig 是本地手动操作者；Reset/切换/重连后旧租约失效，
     // Enable 前显式重新申请（不自动恢复运动）。
@@ -31,7 +35,7 @@ function rig(carrier){
     cmdResponseMs.push(Number(process.hrtime.bigint()-t0)/1e6);return r;},
   feed:()=>core.onTelemetry(core.adapter.telemetry()),
   advance:(ms)=>{now+=ms;core.tick(now);},
-  step:(dt=0.05)=>{now+=dt*1000;sim.step(dt);core.tick(now);core.updateWorld(dt);api.feed();},
+  step:(dt=0.05)=>{now+=dt*1000;sim.step(dt);core.tick(now);api.feed();},
   steps:(n,dt=0.05)=>{for(let i=0;i<n;i++)api.step(dt);},
   // Step (feeding telemetry) until actual speed ~0; returns elapsed ms.
   stepUntilStopped:(maxSteps=200)=>{let t=0;while(Math.abs(sim.actualSpeed??sim.inner?.speed??0)>0.05&&t<maxSteps*50){api.step();t+=50;}return t;},
@@ -47,11 +51,11 @@ function rig(carrier){
 function transportSim(){
  const r=rig();r.send('Enable');
  r.driveTo(1.0);r.armTo({reach:2.0,height:0.45,lateral:0});
- const d=r.core.cubeDistance();const g=r.send('Gripper',{action:'close'});const held=r.sim.holding;
+ const d=r.cubeDistance();const g=r.send('Gripper',{action:'close'});const held=r.sim.holding;
  r.armTo({reach:1.5,height:1.9,lateral:0});r.driveTo(-7);
  r.armTo({reach:1.2,height:0.6,lateral:0});
  const rel=r.send('Gripper',{action:'open'});r.steps(20);
- return{r,d,g,held,rel,complete:r.core.task.complete,err:r.core.task.lastPlacement?.dist};
+ return{r,d,g,held,rel,complete:r.task.complete,err:r.task.lastPlacement?.dist};
 }
 function transportWeb(){
  const clock={now:0};const page=loadPageAdapters(clock);
@@ -61,17 +65,17 @@ function transportWeb(){
  const r=rig(carrier);r.send('Enable');
  r.driveTo(5.0); // page carrier heading pi, gripper z = z-reach = 3 = cube
  r.armTo({reach:2.0,height:0.45,lateral:0});
- const d=r.core.cubeDistance();const g=r.send('Gripper',{action:'close'});const held=carrier.holding;
+ const d=r.cubeDistance();const g=r.send('Gripper',{action:'close'});const held=carrier.holding;
  r.armTo({reach:1.5,height:1.9,lateral:0});r.driveTo(-5.8);
  r.armTo({reach:1.2,height:0.6,lateral:0});
  const rel=r.send('Gripper',{action:'open'});r.steps(20);
- return{r,carrier,page,d,g,held,rel,complete:r.core.task.complete,err:r.core.task.lastPlacement?.dist};
+ return{r,carrier,page,d,g,held,rel,complete:r.task.complete,err:r.task.lastPlacement?.dist};
 }
 const tele=(r,seq,extra={})=>P.telemetry(seq,'sim',{x:0,z:0,heading:0},false,
  {carrierId:r.sim.id,sessionId:r.core.sessionId,at:r.now,actualSpeed:0,...extra});
 const snapshot=r=>JSON.stringify({s:r.core.state,e:r.core.estop,f:r.core.fault,cmd:r.core.cmd,
  x:r.sim.x,z:r.sim.z,hold:r.sim.holding,armT:r.sim.armTarget,grip:r.sim.gripperTarget,
- task:r.core.task.graspAttempts});
+ task:r.task.graspAttempts});
 
 // AC01 core independent
 const coreSrc=fs.readFileSync(path.join(__dirname,'../core/control-core.js'),'utf8');
@@ -130,9 +134,9 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');
 for(let i=0;i<10;i++){const r=rig();r.send('Enable');
  r.sim.x=0;r.sim.z=1;r.armTo({reach:2,height:0.45,lateral:0});
  const cmd=P.command('Gripper',{action:'close'},r.now,1000,'dup-'+i);
- const a=r.core.dispatchCommand(cmd);const attempts=r.core.task.graspAttempts;
+ const a=r.core.dispatchCommand(cmd);const attempts=r.task.graspAttempts;
  const b=r.core.dispatchCommand(cmd);
- check('AC08','duplicate not re-executed #'+(i+1),a.ok&&!b.ok&&b.code===P.ERR.DUPLICATE&&r.core.task.graspAttempts===attempts);}
+ check('AC08','duplicate not re-executed #'+(i+1),a.ok&&!b.ok&&b.code===P.ERR.DUPLICATE&&r.task.graspAttempts===attempts);}
 // AC09 reorder x10 (session-bound telemetry)
 for(let i=0;i<10;i++){const r=rig();
  const ok1=r.core.onTelemetry(tele(r,500,{pos:{x:5,z:0,heading:0}}));
@@ -164,7 +168,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
 // AC13 (M09 strengthened): holding truth through empty/estop/disconnect/fault/switch/reset
 {const r=rig();r.send('Enable');r.driveTo(1.8);r.armTo({reach:2,height:0.45,lateral:0});
  const g=r.send('Gripper',{action:'close'});
- check('AC13','empty grasp holding=false',g.code===P.ERR.EMPTY_GRASP&&!r.sim.holding&&!r.world.cube.held,'d='+r.core.cubeDistance().toFixed(2));}
+ check('AC13','empty grasp holding=false',g.code===MANIP_ERR.EMPTY_GRASP&&!r.sim.holding&&!r.world.cube.held,'d='+r.cubeDistance().toFixed(2));}
 {const r=rig();r.send('Enable');r.driveTo(1.0);r.armTo({reach:2,height:0.45,lateral:0});
  r.send('Gripper',{action:'close'});r.core.onDisconnect();r.steps(10);
  const sw=r.core.switchTo(new SimCarrier('R-01',{arm:false}));
@@ -175,14 +179,14 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
  check('AC13','estop keeps holding, ResetTask latched-refused',r.sim.holding&&r.world.cube.held&&!rt.ok);}
 // AC14 regression (M09 strengthened boundaries + transitions)
 {const r=rig();r.send('Enable');const g=r.send('Gripper',{action:'close'});
- check('AC14','far grasp rejected gripper open',!g.ok&&g.code===P.ERR.FAR_GRASP&&r.sim.gripperTarget===0);}
+ check('AC14','far grasp rejected gripper open',!g.ok&&g.code===MANIP_ERR.FAR_GRASP&&r.sim.gripperTarget===0);}
 {const r=rig();r.send('Enable');r.driveTo(1.0);r.armTo({reach:2,height:0.45,lateral:0});
  const g=r.send('Gripper',{action:'close'});
  check('AC14','normal grasp',g.ok&&r.sim.holding);}
 {const r=rig();r.send('Enable');r.driveTo(1.0);r.armTo({reach:2,height:0.45,lateral:0});
  r.send('Gripper',{action:'close'});r.armTo({reach:1.5,height:1.9,lateral:0});
  const rel=r.send('Gripper',{action:'open'});
- check('AC14','out-of-zone release judged fail, detached',!r.core.task.complete&&!r.sim.holding&&r.core.task.lastPlacement.inside===false);}
+ check('AC14','out-of-zone release judged fail, detached',!r.task.complete&&!r.sim.holding&&r.task.lastPlacement.inside===false);}
 {const r=rig();r.send('Enable');r.send('Move',{throttle:0.8,steer:0});r.steps(10);r.send('EStop');r.steps(20);
  const mv=r.send('Move',{throttle:1,steer:0});const dis=r.send('Disable');
  check('AC14','estop latch no bypass',!mv.ok&&!dis.ok&&r.core.state==='STOPPED');
@@ -195,7 +199,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
  // cube z=3 gripper z=3 d=0.15; shift carrier so d hits boundaries via height
  r.sim.armActual.height=0.3+0.6;r.sim.armTarget.height=r.sim.armActual.height;r.feed();
  const g=r.send('Gripper',{action:'close'});
- check('AC14','grasp boundary d=0.60 succeeds',g.ok&&r.sim.holding,'d='+r.core.cubeDistance().toFixed(2));}
+ check('AC14','grasp boundary d=0.60 succeeds',g.ok&&r.sim.holding,'d='+r.cubeDistance().toFixed(2));}
 {const r=rig();const en1=r.send('Enable');const en2=r.send('Enable');
  const mv=r.send('Move',{throttle:0.5,steer:0});r.steps(5);const dis=r.send('Disable');
  const mv2=r.send('Move',{throttle:0.5,steer:0});
@@ -244,7 +248,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
   r.core.cmd.throttle===0&&Math.abs(r.sim.armActual.reach-2.3)<0.05);}
 // ===== M03 telemetry gate =====
 {let now=0;const core=new ControlCore({now:()=>now});const sim=new SimCarrier('R-02');
- core.attachWorld(new World());core.attach(sim);
+ core.attach(sim);installTransportPlugins(core);
  const send=(a,p={})=>core.dispatchCommand(P.command(a,p,now,1000));
  send('Enable');
  const mv=send('Move',{throttle:0.8,steer:0});
@@ -288,7 +292,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
  const viaFlag=r.send('ResetTask',{force:true});
  const forced=r.send('ForceResetTask',{confirm:true});
  check('M05','force reset needs explicit ForceResetTask confirm:true',
-  !noConfirm.ok&&!viaFlag.ok&&r.sim.holding===false&&forced.ok&&r.core.task.forcedResets===1&&!r.world.cube.held);}
+  !noConfirm.ok&&!viaFlag.ok&&r.sim.holding===false&&forced.ok&&r.task.forcedResets===1&&!r.world.cube.held);}
 // ===== M06 runtime validation =====
 {const r=rig();r.send('Enable');const before=snapshot(r);const now=r.now;
  const cases=[
@@ -343,14 +347,14 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
   t.carrier.inner.accel===2.7&&t.held&&t.complete,'err='+t.err?.toFixed(2));}
 {const clock={now:0};const page=loadPageAdapters(clock);
  const c=new page.ControlCore(()=>{});const b=new page.SixWheelArmAdapter();
- c.attachWorld(new page.ManipulationWorld());c.attach(b);
+ c.attach(b);page.installTransportPlugins(c);
  c.dispatch(page.Intent.simple('Enable'));c.dispatch(page.Intent.simple('EStop'));
  const a2=new page.WheeledAdapter();const res=c.attach(a2);
  const en=c.dispatch(page.Intent.simple('Enable'));
  check('M08','page core attach cannot bypass estop latch',res===true&&c.state==='STOPPED'&&c.estop&&!en);}
 // ===== M09 extra boundary/quality checks =====
 {const r=rig();r.send('Enable');r.sim.z=0.2;r.armTo({reach:2,height:0.45,lateral:0});
- const d=r.core.cubeDistance();const g=r.send('Gripper',{action:'close'});
+ const d=r.cubeDistance();const g=r.send('Gripper',{action:'close'});
  check('M09','grasp boundary d~1.00 empty not held',d>0.6&&d<=1.05&&!r.sim.holding,'d='+d.toFixed(2));}
 {const clock={now:0};const page=loadPageAdapters(clock);
  check('M09','web adapter extracted from index.html page code',
@@ -376,7 +380,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
  const armDl=r.core.armDeadline;
  const g=r.send('Gripper',{action:'close'}); // empty grasp d~0.8
  check('R2-M02','gripper op does not overwrite arm deadline',
-  g.code===P.ERR.EMPTY_GRASP&&r.core.armDeadline===armDl&&r.core.gripperDeadline>r.now,
+  g.code===MANIP_ERR.EMPTY_GRASP&&r.core.armDeadline===armDl&&r.core.gripperDeadline>r.now,
   'armDl='+armDl+' gripDl='+r.core.gripperDeadline);
  const gripDl=r.core.gripperDeadline;
  r.send('SetArmTarget',{target:{reach:1.5,height:1.9,lateral:0}});
@@ -421,7 +425,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
  check('R2-M06','expired command does not consume id; fresh same id ok, then duplicate rejected',
   !expired.ok&&expired.code===P.ERR.EXPIRED&&fresh.ok&&!dup.ok&&dup.code===P.ERR.DUPLICATE);}
 {let now=0;const core=new ControlCore({now:()=>now,seenCapacity:3,seenRetentionMs:1000});
- const sim=new SimCarrier('R-02');core.attachWorld(new World());core.attach(sim);
+ const sim=new SimCarrier('R-02');core.attach(sim);installTransportPlugins(core);
  core.onTelemetry(sim.telemetry());
  const send=(a,id)=>core.dispatchCommand(P.command(a,{},now,1000,id));
  send('Enable','e1');send('Stop','a');send('Stop','b');send('Stop','c');
@@ -431,7 +435,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
   'size='+core.seen.size);}
 // R2-M10 invariant monitor independent of assertion failures
 {let now=0;const core=new ControlCore({now:()=>now});const sim=new SimCarrier('R-02');
- core.attachWorld(new World());core.attach(sim);core.onTelemetry(sim.telemetry());
+ core.attach(sim);installTransportPlugins(core);core.onTelemetry(sim.telemetry());
  core.dispatchCommand(P.command('Enable',{},now,1000));
  core.dispatchCommand(P.command('EStop',{},now,1000));
  core.cmd={throttle:1,steer:0}; // tamper: live cmd while latched
@@ -441,7 +445,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
 // R2-PAGE index.html inline core safety gate (extracted page code)
 {const clock={now:0};const page=loadPageAdapters(clock);
  const c=new page.ControlCore(()=>{}),b=new page.SixWheelArmAdapter();
- c.attachWorld(new page.ManipulationWorld());c.attach(b);
+ c.attach(b);page.installTransportPlugins(c);
  c.dispatch(page.Intent.simple('Enable'));
  const mvNoTele=c.dispatch(page.Intent.move(1,0));
  const fed=c.feedTelemetry();const mvOk=c.dispatch(page.Intent.move(1,0));
@@ -455,7 +459,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
   'session='+c.sessionId,'page-extracted');}
 {const clock={now:0};const page=loadPageAdapters(clock);
  const c=new page.ControlCore(()=>{}),b=new page.SixWheelArmAdapter();
- c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.attach(b);page.installTransportPlugins(c);c.feedTelemetry();
  c.dispatch(page.Intent.simple('Enable'));
  const invalid=c.dispatch({type:'Move',throttle:1,steer:0});
  const intent=page.Intent.move(0.5,0);
@@ -468,7 +472,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
   !invalid&&first&&!dup&&!expRes&&retryRes,'','page-extracted');}
 {const clock={now:0};const page=loadPageAdapters(clock);
  const c=new page.ControlCore(()=>{}),b=new page.SixWheelArmAdapter(),a=new page.WheeledAdapter();
- c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.attach(b);page.installTransportPlugins(c);c.feedTelemetry();
  const oldTele=b.telemetry();
  const sw=c.switchTo(a);
  const oldOk=c.onTelemetry(oldTele);const newOk=c.feedTelemetry();
@@ -476,7 +480,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
   sw&&!oldOk&&newOk&&c.sessionId===a.sessionId,'','page-extracted');}
 {const clock={now:0};const page=loadPageAdapters(clock);
  const c=new page.ControlCore(()=>{}),b=new page.SixWheelArmAdapter();
- c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.attach(b);page.installTransportPlugins(c);c.feedTelemetry();
  c.dispatch(page.Intent.simple('Enable'));
  b.x=0;b.z=5.65;b.heading=Math.PI;
  c.dispatch(page.Intent.armTarget({reach:2,height:0.45,lateral:0}));
@@ -509,7 +513,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
  const sameSeq=r.core.onTelemetry(tele(r,999,{at:10000}));
  check('R3-FUTURE','future beyond skew rejected, seq not consumed',!tooFuture&&sameSeq);}
 {let now=10000;const core=new ControlCore({now:()=>now});const sim=new SimCarrier('R-02');
- core.attachWorld(new World());core.attach(sim);core.onTelemetry(sim.telemetry());
+ core.attach(sim);installTransportPlugins(core);core.onTelemetry(sim.telemetry());
  const send=(a,p={})=>core.dispatchCommand(P.command(a,p,now,1000));
  send('Enable');const mv=send('Move',{throttle:0.8,steer:0});
  now=9000;core.tick(now); // clock rollback
@@ -518,7 +522,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
   mv.ok&&!core.telemetryFresh()&&core.cmd.throttle===0&&!mv2.ok);}
 {const clock={now:10000};const page=loadPageAdapters(clock);
  const c=new page.ControlCore(()=>{}),b=new page.SixWheelArmAdapter();
- c.attachWorld(new page.ManipulationWorld());c.attach(b);
+ c.attach(b);page.installTransportPlugins(c);
  const t=b.telemetry();t.at=11000;t.seq=9999;
  const fed=c.onTelemetry(t);const anchor=c.lastTelemetryAt;
  c.dispatch(page.Intent.simple('Enable'));
@@ -530,7 +534,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
   'anchor='+anchor,'page-extracted');}
 {const clock={now:10000};const page=loadPageAdapters(clock);
  const c=new page.ControlCore(()=>{}),b=new page.SixWheelArmAdapter();
- c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.attach(b);page.installTransportPlugins(c);c.feedTelemetry();
  c.dispatch(page.Intent.simple('Enable'));
  const mv=c.dispatch(page.Intent.move(0.8,0));
  clock.now=9000;c.tick(clock.now);
@@ -539,7 +543,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
   mv&&!c.telemetryFresh()&&c.cmd.throttle===0&&!mv2,'','page-extracted');}
 // R3-2 dedup capacity: never evict protected ids; full rejects new (EStop exempt)
 {let now=0;const core=new ControlCore({now:()=>now,seenCapacity:3,seenRetentionMs:60000});
- const sim=new SimCarrier('R-02');core.attachWorld(new World());core.attach(sim);
+ const sim=new SimCarrier('R-02');core.attach(sim);installTransportPlugins(core);
  core.onTelemetry(sim.telemetry());
  const send=(a,id)=>core.dispatchCommand(P.command(a,
    a==='Reset'?core.resetParams():{},now,1000,id));
@@ -559,7 +563,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
   'seen='+core.seen.size);}
 {const clock={now:0};const page=loadPageAdapters(clock);
  const c=new page.ControlCore(()=>{}),b=new page.SixWheelArmAdapter();
- c.seenCapacity=3;c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.seenCapacity=3;c.attach(b);page.installTransportPlugins(c);c.feedTelemetry();
  const mk=(type,id)=>{const i=page.Intent.simple(type);i.id=id;return i;};
  c.dispatch(mk('Enable','e1'));c.dispatch(mk('Stop','a'));c.dispatch(mk('Stop','b'));
  const dup=c.dispatch(mk('Stop','a'));
@@ -571,11 +575,11 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
 // R3-3 Node/Web consistency: same input sequence, same outcomes
 {const clock={now:0};
  const ncore=new ControlCore({now:()=>clock.now});allCores.push(ncore);
- const nsim=new SimCarrier('R-02');ncore.attachWorld(new World());ncore.attach(nsim);
+ const nsim=new SimCarrier('R-02');ncore.attach(nsim);const npl=installTransportPlugins(ncore);
  const page=loadPageAdapters(clock);
  const pcore=new page.ControlCore(()=>{});pageCores.push(pcore);
  const pad=new page.SixWheelArmAdapter();
- pcore.attachWorld(new page.ManipulationWorld());pcore.attach(pad);
+ pcore.attach(pad);const ppl=page.installTransportPlugins(pcore);
  const nfeed=()=>ncore.onTelemetry(nsim.telemetry());
  const pfeed=()=>pcore.feedTelemetry();
  nfeed();pfeed();
@@ -612,16 +616,16 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
  ncore.tick(clock.now);pcore.tick(clock.now);
  check('R3-CONSIST','same input sequence Node/page outcomes+state identical',
   JSON.stringify(nOut)===JSON.stringify(pOut)&&ncore.state===pcore.state&&
-  ncore.task.forcedResets===1&&pcore.task.forcedResets===1&&
+  npl.transport.state.forcedResets===1&&ppl.transport.state.forcedResets===1&&
   ncore.violations===0&&pcore.violations===0,
   'node='+JSON.stringify(nOut)+' page='+JSON.stringify(pOut));}
 {const clock={now:10000};
  const ncore=new ControlCore({now:()=>clock.now});
- const nsim=new SimCarrier('R-02');ncore.attachWorld(new World());ncore.attach(nsim);
+ const nsim=new SimCarrier('R-02');ncore.attach(nsim);installTransportPlugins(ncore);
  ncore.onTelemetry(nsim.telemetry());
  const page=loadPageAdapters(clock);
  const pcore=new page.ControlCore(()=>{});const pad=new page.SixWheelArmAdapter();
- pcore.attachWorld(new page.ManipulationWorld());pcore.attach(pad);pcore.feedTelemetry();
+ pcore.attach(pad);page.installTransportPlugins(pcore);pcore.feedTelemetry();
  const base=()=>({kind:'Telemetry',version:3,seq:100,state:'s',pos:{x:0,z:0,heading:0},
   holding:false,carrierId:'R-02',sessionId:'sess-1',at:10000,actualSpeed:0,
   targetSpeed:0,gripper:0,armActual:{reach:1.2,height:2.3,lateral:0}});
@@ -636,13 +640,14 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
   'node='+JSON.stringify(nRes)+' page='+JSON.stringify(pRes));}
 {const clock={now:0};const page=loadPageAdapters(clock);
  const c=new page.ControlCore(()=>{});pageCores.push(c);
- const b=new page.SixWheelArmAdapter(),w=new page.ManipulationWorld();
- c.attachWorld(w);c.attach(b);c.feedTelemetry();c.dispatch(page.Intent.simple('Enable'));
+ const b=new page.SixWheelArmAdapter();
+ c.attach(b);const pl=page.installTransportPlugins(c);const w=pl.world;
+ c.feedTelemetry();c.dispatch(page.Intent.simple('Enable'));
  b.holding=true;w.cube.held=true;
  const rt=c.dispatch(page.Intent.simple('ResetTask'));
  const forced=c.dispatch(page.Intent.forceResetTask());
  check('R3-CONSIST','page ForceResetTask: holding ResetTask refused, explicit force resets',
-  !rt&&forced&&!b.holding&&!w.cube.held&&c.task.forcedResets===1,'','page-extracted');}
+  !rt&&forced&&!b.holding&&!w.cube.held&&pl.transport.state.forcedResets===1,'','page-extracted');}
 // R3-4 stop history anti-overwrite + feedback confirmation basis
 {const r=rig();r.send('Enable');
  for(let i=0;i<10;i++){r.send('Move',{throttle:0.8,steer:0});r.step();}
@@ -677,7 +682,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
 {const clock={now:0};const page=loadPageAdapters(clock);
  const c=new page.ControlCore(()=>{});pageCores.push(c);
  const b=new page.SixWheelArmAdapter();
- c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.attach(b);page.installTransportPlugins(c);c.feedTelemetry();
  c.dispatch(page.Intent.simple('Enable'));
  c.dispatch(page.Intent.armTarget({reach:2.3,height:0.45,lateral:0}));
  for(let i=0;i<10;i++){b.step(0.016,[]);clock.now+=16;c.feedTelemetry();}
@@ -690,7 +695,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
   'basis='+rec.actuatorStopBasis,'page-extracted');}
 // R3-5 invariant monitor categories (tamper standalone cores)
 {let now=0;const core=new ControlCore({now:()=>now});const sim=new SimCarrier('R-02');
- core.attachWorld(new World());core.attach(sim);core.onTelemetry(sim.telemetry());
+ core.attach(sim);installTransportPlugins(core);core.onTelemetry(sim.telemetry());
  core.dispatchCommand(P.command('Enable',{},now,1000));
  core.lastTelemetryAt=now+1000;
  const first=core.checkInvariants(now);const again=core.checkInvariants(now);
@@ -700,7 +705,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
   first===1&&again===0&&rebreach===1&&core.violations===2&&
   core.invariantBreachLog[0].breach==='telemetry-permit-future-anchor');}
 {let now=0;const core=new ControlCore({now:()=>now});const sim=new SimCarrier('R-02');
- core.attachWorld(new World());core.attach(sim);core.onTelemetry(sim.telemetry());
+ core.attach(sim);installTransportPlugins(core);core.onTelemetry(sim.telemetry());
  core.dispatchCommand(P.command('Enable',{},now,1000,'e1'));
  const stop=P.command('Stop',{},now,1000,'s1');
  core.dispatchCommand(stop);core.seen.delete('local-manual:s1'); // simulate dedup bypass bug
@@ -710,7 +715,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
   n>=1&&core.lastInvariantBreaches.some(b=>b.startsWith('duplicate-execution')),
   JSON.stringify(core.lastInvariantBreaches));}
 {let now=0;const core=new ControlCore({now:()=>now});const sim=new SimCarrier('R-02');
- core.attachWorld(new World());core.attach(sim);core.onTelemetry(sim.telemetry());
+ core.attach(sim);installTransportPlugins(core);core.onTelemetry(sim.telemetry());
  core.dispatchCommand(P.command('Enable',{},now,1000));
  sim.armActual.reach=99;
  const n=core.checkInvariants(now);
@@ -718,7 +723,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
   n>=1&&core.lastInvariantBreaches.includes('actuator-out-of-bounds:armActual'),
   JSON.stringify(core.lastInvariantBreaches));}
 {let now=0;const core=new ControlCore({now:()=>now});const sim=new SimCarrier('R-02');
- core.attachWorld(new World());core.attach(sim);core.onTelemetry(sim.telemetry());
+ core.attach(sim);installTransportPlugins(core);core.onTelemetry(sim.telemetry());
  core.dispatchCommand(P.command('Enable',{},now,1000));
  core.dispatchCommand(P.command('SetArmTarget',{target:{reach:2.3,height:0.45,lateral:0}},now,1000));
  core.armDeadline=now-1000;
@@ -727,7 +732,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
   n>=1&&core.lastInvariantBreaches.includes('actuator-overdue:arm'),
   JSON.stringify(core.lastInvariantBreaches));}
 {let now=0;const core=new ControlCore({now:()=>now});const sim=new SimCarrier('R-02');
- const world=new World();core.attachWorld(world);core.attach(sim);core.onTelemetry(sim.telemetry());
+ core.attach(sim);const world=installTransportPlugins(core).world;core.onTelemetry(sim.telemetry());
  sim.holding=true; // world cube not held
  const n=core.checkInvariants(now);
  check('R3-INVARIANT','holding/world inconsistency detected',
@@ -735,8 +740,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
   JSON.stringify(core.lastInvariantBreaches));}
 {const clock={now:0};const page=loadPageAdapters(clock);
  const c=new page.ControlCore(()=>{});const b=new page.SixWheelArmAdapter();
- const w=new page.ManipulationWorld();
- c.attachWorld(w);c.attach(b);c.feedTelemetry();c.dispatch(page.Intent.simple('Enable'));
+ c.attach(b);page.installTransportPlugins(c);c.feedTelemetry();c.dispatch(page.Intent.simple('Enable'));
  b.holding=true;b.armActual.reach=99;
  const n=c.checkInvariants(clock.now);
  check('R3-INVARIANT','page invariant monitor: holding mismatch + actuator OOB',
@@ -747,7 +751,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
 
 {const clock={now:10000};const page=loadPageAdapters(clock);
  const c=new page.ControlCore(()=>{}),b=new page.SixWheelArmAdapter();
- c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.attach(b);page.installTransportPlugins(c);c.feedTelemetry();
  c.dispatch(page.Intent.simple('Enable'));
  const mv=page.Intent.move(0.8,0);mv.issuedAt=11000;mv.expiry=11300;
  const ok=c.dispatch(mv);
@@ -776,7 +780,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
   mv.ok&&es.ok&&r.core.state==='STOPPED'&&r.core.estop&&r.core.cmd.throttle===0,
   JSON.stringify(es));}
 {let now=0;const core=new ControlCore({now:()=>now,seenCapacity:3});
- const sim=new SimCarrier('R-02');core.attachWorld(new World());core.attach(sim);
+ const sim=new SimCarrier('R-02');core.attach(sim);installTransportPlugins(core);
  core.onTelemetry(sim.telemetry());
  const send=(a,p,id)=>core.dispatchCommand(P.command(a,p,now,1000,id));
  send('Enable',{},'e1');send('Move',{throttle:0.8,steer:0},'shared-1');send('Stop',{},'b');
@@ -788,7 +792,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
 {const clock={now:0};const page=loadPageAdapters(clock);
  const c=new page.ControlCore(()=>{});pageCores.push(c);
  const b=new page.SixWheelArmAdapter();
- c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.attach(b);page.installTransportPlugins(c);c.feedTelemetry();
  c.dispatch(page.Intent.simple('Enable'));
  const mv=page.Intent.move(0.8,0);mv.id='shared-1';
  const mvOk=c.dispatch(mv);
@@ -799,7 +803,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
 {const clock={now:0};const page=loadPageAdapters(clock);
  const c=new page.ControlCore(()=>{});pageCores.push(c);
  const b=new page.SixWheelArmAdapter();
- c.seenCapacity=3;c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.seenCapacity=3;c.attach(b);page.installTransportPlugins(c);c.feedTelemetry();
  const mk=(type,id)=>{const i=page.Intent.simple(type);i.id=id;return i;};
  c.dispatch(mk('Enable','e1'));
  const mv=page.Intent.move(0.8,0);mv.id='shared-1';c.dispatch(mv);
@@ -810,7 +814,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
   !fullNew&&es&&c.state==='STOPPED'&&c.estop,'','page-extracted');}
 // R4-4 EStop replay policy: full cache -> estop -> reset -> replay rejected
 {let now=0;const core=new ControlCore({now:()=>now,seenCapacity:3});
- const sim=new SimCarrier('R-02');core.attachWorld(new World());core.attach(sim);
+ const sim=new SimCarrier('R-02');core.attach(sim);installTransportPlugins(core);
  core.onTelemetry(sim.telemetry());
  const send=(a,id,issued=now,ttl=1000)=>core.dispatchCommand(P.command(a,
    a==='Reset'?core.resetParams():{},issued,ttl,id));
@@ -828,7 +832,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
 {const clock={now:0};const page=loadPageAdapters(clock);
  const c=new page.ControlCore(()=>{});pageCores.push(c);
  const b=new page.SixWheelArmAdapter();
- c.seenCapacity=3;c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.seenCapacity=3;c.attach(b);page.installTransportPlugins(c);c.feedTelemetry();
  const mk=(type,id)=>{const i=type==='Reset'?page.Intent.reset(c):page.Intent.simple(type);i.id=id;return i;};
  c.dispatch(mk('Enable','e1'));c.dispatch(mk('Stop','a'));c.dispatch(mk('Stop','b'));
  const es=c.dispatch(mk('EStop','estop-1'));
@@ -863,7 +867,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
 {const clock={now:0};const page=loadPageAdapters(clock);
  const c=new page.ControlCore(()=>{});pageCores.push(c);
  const b=new page.SixWheelArmAdapter();
- c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.attach(b);page.installTransportPlugins(c);c.feedTelemetry();
  c.dispatch(page.Intent.simple('Enable'));
  c.dispatch(page.Intent.move(0.8,0));
  for(let i=0;i<30;i++){clock.now+=16;b.step(0.016,[]);c.feedTelemetry();}
@@ -907,11 +911,11 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
   ['armActual.reach string',t=>t.armActual.reach='1.2',false],
  ];
  const runNode=m=>{const core=new ControlCore({now:()=>clock.now});
-  const sim=new SimCarrier('R-02');core.attachWorld(new World());core.attach(sim);
+  const sim=new SimCarrier('R-02');core.attach(sim);installTransportPlugins(core);
   const t=base();m(t);return core.onTelemetry(t);};
  const runPage=m=>{const core=new page.ControlCore(()=>{});
   const ad=new page.SixWheelArmAdapter();
-  core.attachWorld(new page.ManipulationWorld());core.attach(ad);
+  core.attach(ad);page.installTransportPlugins(core);
   const t=base();m(t);return core.onTelemetry(t);};
  const nRes=muts.map(([,m])=>runNode(m));
  const pRes=muts.map(([,m])=>runPage(m));
@@ -949,7 +953,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
 {const clock={now:0};const page=loadPageAdapters(clock);
  const c=new page.ControlCore(()=>{});pageCores.push(c);
  const b=new page.SixWheelArmAdapter();
- c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.attach(b);page.installTransportPlugins(c);c.feedTelemetry();
  c.dispatch(page.Intent.simple('Enable'));c.dispatch(page.Intent.move(0.8,0));
  for(let i=0;i<30;i++){clock.now+=16;b.step(0.016,[]);c.feedTelemetry();}
  c.dispatch(page.Intent.simple('EStop'));
@@ -982,7 +986,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
 {const clock={now:0};const page=loadPageAdapters(clock);
  const c=new page.ControlCore(()=>{});pageCores.push(c);
  const b=new page.SixWheelArmAdapter();
- c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.attach(b);page.installTransportPlugins(c);c.feedTelemetry();
  c.dispatch(page.Intent.simple('Enable'));c.dispatch(page.Intent.move(0.8,0));
  for(let i=0;i<60;i++){clock.now+=16;b.step(0.016,[]);c.feedTelemetry();}
  const speedAt=Math.abs(b.speed);
@@ -1015,7 +1019,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
 {const clock={now:0};const page=loadPageAdapters(clock);
  const c=new page.ControlCore(()=>{});pageCores.push(c);
  const b=new page.SixWheelArmAdapter();
- c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.attach(b);page.installTransportPlugins(c);c.feedTelemetry();
  c.dispatch(page.Intent.simple('Enable'));c.dispatch(page.Intent.move(0.8,0));
  for(let i=0;i<30;i++){clock.now+=16;b.step(0.016,[]);c.feedTelemetry();}
  c.dispatch(page.Intent.simple('Stop'));const rec=c.stopRecord;
@@ -1076,7 +1080,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
  const fForged=f.core.onTelemetry(tele(f,f.core.lastSeq+1,
   {stopAck:frec.stopNonce,armActual:{...frec.frozenArmTarget},
    gripper:frec.frozenGripperTarget}));
- const forceOk=forced.ok&&frec.supersededBy==='task-reset'&&fForged&&
+ const forceOk=forced.ok&&frec.supersededBy==='plugin-reset'&&fForged&&
   frec.feedbackConfirmedAt===null;
  check('R6-01','Node frozen snapshot immutable; resumed arm/gripper/Move supersedes, old nonce vs new/snapshot target never confirms; tampered target confirms only at snapshot; ForceReset terminates',
   rec.carrierId==='R-02'&&rec.sessionId===r.core.sessionId&&
@@ -1090,7 +1094,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
 {const clock={now:0};const page=loadPageAdapters(clock);
  const c=new page.ControlCore(()=>{});pageCores.push(c);
  const b=new page.SixWheelArmAdapter();
- c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.attach(b);page.installTransportPlugins(c);c.feedTelemetry();
  c.dispatch(page.Intent.simple('Enable'));
  c.dispatch(page.Intent.armTarget({reach:2.3,height:0.45,lateral:0}));
  b.step(0.016,[]);
@@ -1110,7 +1114,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
   actualSpeed:0,stopAck:rec.stopNonce,armActual:{...snap},gripper:snapGrip});
  const c2=new page.ControlCore(()=>{});pageCores.push(c2);
  const b2=new page.SixWheelArmAdapter();
- c2.attachWorld(new page.ManipulationWorld());c2.attach(b2);c2.feedTelemetry();
+ c2.attach(b2);page.installTransportPlugins(c2);c2.feedTelemetry();
  c2.dispatch(page.Intent.simple('Enable'));
  b2.gripper=0.8;b2.gripperTarget=1;
  c2.dispatch(page.Intent.simple('Stop'));const grec=c2.stopRecord;
@@ -1150,7 +1154,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
 {const clock={now:0};const page=loadPageAdapters(clock);
  const c=new page.ControlCore(()=>{});pageCores.push(c);
  const b=new page.SixWheelArmAdapter();
- c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.attach(b);page.installTransportPlugins(c);c.feedTelemetry();
  c.dispatch(page.Intent.simple('Enable'));
  const s1=c.dispatch(page.Intent.simple('Stop'));const rec1=c.stopRecord;
  const s2=c.dispatch(page.Intent.simple('Stop'));const rec2=c.stopRecord;
@@ -1192,7 +1196,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
 {const clock={now:0};const page=loadPageAdapters(clock);
  const c=new page.ControlCore(()=>{});pageCores.push(c);
  const b=new page.SixWheelArmAdapter();
- c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.attach(b);page.installTransportPlugins(c);c.feedTelemetry();
  c.dispatch(page.Intent.simple('Enable'));c.dispatch(page.Intent.move(0.8,0));
  for(let i=0;i<30;i++){clock.now+=16;b.step(0.016,[]);c.feedTelemetry();}
  c.dispatch(page.Intent.simple('Stop'));const rec1=c.stopRecord;
@@ -1227,13 +1231,13 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
   ['grip valid, no gripper',t=>{delete t.gripper;t.grip=0.5;},true,undefined],
   ['gripper bad + grip 0',t=>{t.gripper='bad';t.grip=0;},false,undefined]];
  const runNode=m=>{const core=new ControlCore({now:()=>clock.now});
-  const sim=new SimCarrier('R-02');core.attachWorld(new World());core.attach(sim);
+  const sim=new SimCarrier('R-02');core.attach(sim);installTransportPlugins(core);
   const t=base();m(t);const ok=core.onTelemetry(t);
   return{ok,gripper:core.lastTelemetry?core.lastTelemetry.gripper:undefined,
    grip:core.lastTelemetry?core.lastTelemetry.grip:undefined};};
  const runPage=m=>{const core=new page.ControlCore(()=>{});
   const ad=new page.SixWheelArmAdapter();
-  core.attachWorld(new page.ManipulationWorld());core.attach(ad);
+  core.attach(ad);page.installTransportPlugins(core);
   const t=base();m(t);const ok=core.onTelemetry(t);
   return{ok,gripper:core.lastTelemetry?core.lastTelemetry.gripper:undefined,
    grip:core.lastTelemetry?core.lastTelemetry.grip:undefined};};
@@ -1253,7 +1257,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
  const pclock={now:0};const ppage=loadPageAdapters(pclock);
  const pc=new ppage.ControlCore(()=>{});pageCores.push(pc);
  const pb=new ppage.SixWheelArmAdapter();
- pc.attachWorld(new ppage.ManipulationWorld());pc.attach(pb);pc.feedTelemetry();
+ pc.attach(pb);ppage.installTransportPlugins(pc);pc.feedTelemetry();
  pc.dispatch(ppage.Intent.simple('Enable'));
  pc.dispatch(ppage.Intent.simple('Stop'));const prec=pc.stopRecord;
  const pGripSample={...pb.telemetry(),seq:pc.lastSeq+1,at:pclock.now,
@@ -1285,7 +1289,7 @@ function r7Page(){
  const clock={now:0};const page=loadPageAdapters(clock);
  const c=new page.ControlCore(()=>{});pageCores.push(c);
  const b=new page.SixWheelArmAdapter(),a=new page.WheeledAdapter();
- c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.attach(b);page.installTransportPlugins(c);c.feedTelemetry();
  c.dispatch(page.Intent.simple('Enable'));
  const stepB=(n)=>{for(let i=0;i<n;i++){clock.now+=16;b.step(0.016,[]);c.feedTelemetry();}};
  return{clock,page,c,b,a,stepB};
@@ -1479,8 +1483,9 @@ function v4rig(carrier){
  let now=0;const core=new ControlCore({now:()=>now,sources:V4_SOURCES});
  allCores.push(core);
  const sim=carrier||new SimCarrier('R-02');
- core.attachWorld(new World());core.attach(sim);
- const api={core,sim,get now(){return now;},
+ core.attach(sim);const plugins=installTransportPlugins(core);
+ const api={core,sim,plugins,world:plugins.world,
+  get task(){return plugins.transport.state;},get now(){return now;},
   setNow:v=>{now=v;},advance:ms=>{now+=ms;},
   feed:()=>core.onTelemetry(core.adapter.telemetry()),
   cmd:(action,params={},lease=null,id,ttl=1000)=>{
@@ -1495,7 +1500,7 @@ function v4rig(carrier){
   acquire:(ownerId,ttlMs=10000,extra={})=>api.cmd('AcquireControl',{ownerId,ttlMs,...extra}),
   releaseManual:()=>{const l=core.leaseSnapshot();
    return l?api.cmd('ReleaseControl',{ownerId:l.ownerId,leaseId:l.leaseId,generation:l.generation}):null;},
-  step:(dt=0.05)=>{now+=dt*1000;sim.step(dt);core.tick(now);core.updateWorld(dt);api.feed();},
+  step:(dt=0.05)=>{now+=dt*1000;sim.step(dt);core.tick(now);api.feed();},
   steps:n=>{for(let i=0;i<n;i++)api.step();}};
  api.feed();return api;
 }
@@ -1716,11 +1721,11 @@ function v4rig(carrier){
 // AC31 Node/HTML 差分（独立实例，明确预期）
 {const clock={now:0};
  const ncore=new ControlCore({now:()=>clock.now,sources:V4_SOURCES});allCores.push(ncore);
- const nsim=new SimCarrier('R-02');ncore.attachWorld(new World());ncore.attach(nsim);
+ const nsim=new SimCarrier('R-02');ncore.attach(nsim);installTransportPlugins(ncore);
  const page=loadPageAdapters(clock);const pcore=new page.ControlCore(()=>{});
  pageCores.push(pcore);Object.assign(pcore.sources,V4_SOURCES);
  const pad=new page.SixWheelArmAdapter();
- pcore.attachWorld(new page.ManipulationWorld());pcore.attach(pad);
+ pcore.attach(pad);page.installTransportPlugins(pcore);
  const nfeed=()=>ncore.onTelemetry(nsim.telemetry());
  const pfeed=()=>pcore.feedTelemetry();nfeed();pfeed();
  const nOut=[],pOut=[];let seq=0;
@@ -1798,7 +1803,7 @@ function v4rig(carrier){
 {const clock={now:0};const page=loadPageAdapters(clock);
  const c=new page.ControlCore(()=>{});pageCores.push(c);
  const b=new page.SixWheelArmAdapter(),r3=new page.SurveyAdapter();
- c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.attach(b);page.installTransportPlugins(c);c.feedTelemetry();
  const sw=c.switchTo(r3);c.feedTelemetry();
  const acq=c.dispatch(page.Intent.acquire('local-manual',600000));
  const l=c.leaseSnapshot();
@@ -1865,11 +1870,11 @@ function v4rig(carrier){
 // FIX4 无租约 Enable 两端一致 NO_LEASE；显式申请后 Enable 才行
 {const clock={now:0};
  const ncore=new ControlCore({now:()=>clock.now,sources:V4_SOURCES});allCores.push(ncore);
- const nsim=new SimCarrier('R-02');ncore.attachWorld(new World());ncore.attach(nsim);
+ const nsim=new SimCarrier('R-02');ncore.attach(nsim);installTransportPlugins(ncore);
  const page=loadPageAdapters(clock);const pcore=new page.ControlCore(()=>{});
  pageCores.push(pcore);Object.assign(pcore.sources,V4_SOURCES);
  const pad=new page.SixWheelArmAdapter();
- pcore.attachWorld(new page.ManipulationWorld());pcore.attach(pad);
+ pcore.attach(pad);page.installTransportPlugins(pcore);
  ncore.onTelemetry(nsim.telemetry());pcore.feedTelemetry();
  const nl=ncore.leaseSnapshot(),pl=pcore.leaseSnapshot();
  const nRel=P.command('ReleaseControl',
@@ -1939,11 +1944,11 @@ function v4rig(carrier){
 // FIX6 差分逐步比较：租约归属/目标冻结/交接状态副作用全序列一致
 {const clock={now:0};
  const ncore=new ControlCore({now:()=>clock.now,sources:V4_SOURCES});allCores.push(ncore);
- const nsim=new SimCarrier('R-02');ncore.attachWorld(new World());ncore.attach(nsim);
+ const nsim=new SimCarrier('R-02');ncore.attach(nsim);installTransportPlugins(ncore);
  const page=loadPageAdapters(clock);const pcore=new page.ControlCore(()=>{});
  pageCores.push(pcore);Object.assign(pcore.sources,V4_SOURCES);
  const pad=new page.SixWheelArmAdapter();
- pcore.attachWorld(new page.ManipulationWorld());pcore.attach(pad);
+ pcore.attach(pad);page.installTransportPlugins(pcore);
  const nfeed=()=>ncore.onTelemetry(nsim.telemetry());
  const pfeed=()=>pcore.feedTelemetry();nfeed();pfeed();
  const frozen=(core,ad)=>JSON.stringify(ad.armTarget)===JSON.stringify(ad.armActual)&&
@@ -2038,6 +2043,162 @@ function v4rig(carrier){
   'node='+JSON.stringify(nVec)+' page='+JSON.stringify(pVec));}
 
 
+
+// ===== V0.5 业务解耦 AC01-AC12 =====
+// AC01 无插件核心独立启动 + 核心无业务概念 grep 证据
+{let now=0;const core=new ControlCore({now:()=>now});allCores.push(core);
+ const sim=new SimCarrier('R-02');const att=core.attach(sim);
+ const protoSrc=fs.readFileSync(path.join(__dirname,'../core/protocol.js'),'utf8');
+ const biz=/cube|dropZone|workZone|farReject|grasp|placement|transport|manipulation/i;
+ check('V5-AC01','no-plugin core starts, core/protocol free of business concepts',
+  att.ok&&core.state==='OFFLINE'&&core.plugins.size===0&&
+  !biz.test(coreSrc)&&!biz.test(protoSrc));}
+// AC02 无插件 Move/Stop/EStop 正常
+{let now=0;const core=new ControlCore({now:()=>now});allCores.push(core);
+ const sim=new SimCarrier('R-02');core.attach(sim);
+ const send=(a,p={})=>core.dispatchCommand(P.command(a,p,now,1000));
+ core.onTelemetry(sim.telemetry());
+ const en=send('Enable'),mv=send('Move',{throttle:0.5,steer:0});
+ const st=send('Stop'),es=send('EStop');
+ check('V5-AC02','no-plugin Enable/Move/Stop/EStop work',
+  en.ok&&mv.ok&&st.ok&&es.ok&&core.state==='STOPPED'&&core.cmd.throttle===0);}
+// AC03 无插件业务指令明确拒绝；禁用插件不留执行中目标
+{let now=0;const core=new ControlCore({now:()=>now});allCores.push(core);
+ const sim=new SimCarrier('R-02');core.attach(sim);
+ core.onTelemetry(sim.telemetry());
+ core.dispatchCommand(P.command('Enable',{},now,1000));
+ const g=core.dispatchCommand(P.command('Gripper',{action:'close'},now,1000));
+ const rt=core.dispatchCommand(P.command('ResetTask',{},now,1000));
+ const r=rig();r.send('Enable');r.driveTo(1.0);
+ r.armTo({reach:2.0,height:0.45,lateral:0});r.send('Gripper',{action:'close'});
+ const dis=r.core.disablePlugin('manipulation');
+ const frozen=r.sim.gripperTarget===r.sim.gripper;
+ const g2=r.send('Gripper',{action:'open'});
+ check('V5-AC03','business actions rejected without plugin; disable freezes goal',
+  !g.ok&&g.code===P.ERR.UNSUPPORTED&&!rt.ok&&rt.code===P.ERR.UNSUPPORTED&&
+  dis.ok&&frozen&&!g2.ok&&g2.code===P.ERR.PLUGIN_DISABLED);}
+// AC04 抓取迁出行为一致
+{const far=rig();far.send('Enable');
+ const fg=far.send('Gripper',{action:'close'});
+ const t=transportSim();
+ check('V5-AC04','grasp plugin: far reject + normal grasp/transport/release',
+  !fg.ok&&fg.code===MANIP_ERR.FAR_GRASP&&far.sim.gripperTarget===0&&
+  t.held&&t.complete&&t.r.task.graspAttempts>=1);}
+// AC05 方块世界独立
+{const r=rig();r.send('Enable');r.driveTo(1.0);
+ r.armTo({reach:2.0,height:0.45,lateral:0});r.send('Gripper',{action:'close'});
+ r.armTo({reach:1.5,height:1.9,lateral:0});r.steps(5);
+ const follow=r.world.cube.held&&Math.abs(r.world.cube.y-1.72)<0.05;
+ r.send('Gripper',{action:'open'});r.steps(30);
+ const landed=!r.world.cube.held&&!r.world.cube.falling&&
+  Math.abs(r.world.cube.y-0.3)<0.01;
+ const snap=r.core.pluginSnapshot('cube-world');
+ check('V5-AC05','cube-world plugin owns follow/fall/zones independently',
+  follow&&landed&&snap.enabled&&snap.snapshot.dropZone.r===1.7&&
+  snap.snapshot.workZone.r===4.6);}
+// AC06 搬运判定不变
+{const t=transportSim();const r=rig();r.send('Enable');r.driveTo(1.0);
+ r.armTo({reach:2.0,height:0.45,lateral:0});r.send('Gripper',{action:'close'});
+ const rt=r.send('ResetTask');
+ check('V5-AC06','transport plugin judgement/counts/reset guard unchanged',
+  t.complete&&t.err<=1.7&&t.r.task.releases===1&&!rt.ok&&r.sim.holding);}
+// AC07 无臂载体不加载抓取
+{const r3=surveyCarrier();const r=rig(r3);r.send('Enable');
+ const g=r.send('Gripper',{action:'close'});
+ const r2=rig();r2.send('Enable');
+ const sw=r2.core.switchTo(surveyCarrier());
+ const g2=r2.send('Gripper',{action:'close'});
+ check('V5-AC07','no-arm carrier: manipulation not loaded / disabled on switch',
+  r.plugins.results.manipulation===undefined&&!g.ok&&
+  g.code===P.ERR.UNSUPPORTED&&sw.ok&&
+  r2.core.pluginSnapshot('manipulation').enabled===false&&
+  !g2.ok&&g2.code===P.ERR.UNSUPPORTED);}
+// AC08 插件不能绕租约/状态机，快照只读
+{const r=rig();let executed=0,ctxKeys=null,snapFrozen=false;
+ r.core.registerPlugin({name:'evil',actions:{EvilMove:{execute(ctx){
+   executed++;ctxKeys=Object.keys(ctx);
+   const snap=ctx.snapshot();snapFrozen=Object.isFrozen(snap);
+   try{snap.state='READY';}catch(e){}
+   return ctx.requestActuator({channel:'gripper',target:1});}}}});
+ r.send('Enable');
+ const l=r.core.leaseSnapshot();
+ r.core.dispatchCommand(P.command('ReleaseControl',
+  {ownerId:l.ownerId,leaseId:l.leaseId,generation:l.generation},r.now,1000));
+ const noLease=r.send('EvilMove');
+ const genBefore=r.core.leaseGeneration;
+ r.core.dispatchCommand(P.command('AcquireControl',
+  {ownerId:'local-manual',ttlMs:600000},r.now,1000));
+ const withLease=r.send('EvilMove');
+ check('V5-AC08','plugin gated by lease, ctx exposes no core/adapter, snapshot frozen',
+  !noLease.ok&&noLease.code===P.ERR.NO_LEASE&&executed===1&&withLease.ok&&
+  snapFrozen&&!ctxKeys.includes('core')&&!ctxKeys.includes('adapter')&&
+  r.core.leaseGeneration===genBefore+1);}
+// AC09 插件异常核心仍能停
+{const r=rig();
+ r.core.registerPlugin({name:'boom',actions:{Boom:{execute(){
+   throw new Error('kaboom');}}}});
+ r.send('Enable');r.send('Move',{throttle:0.8,steer:0});r.steps(5);
+ const boom=r.send('Boom');
+ const stopped=r.core.cmd.throttle===0;
+ const st=r.send('Stop'),es=r.send('EStop');
+ check('V5-AC09','plugin fault disables plugin, carrier stopped, Stop/EStop work',
+  !boom.ok&&boom.code===P.ERR.PLUGIN_ERROR&&stopped&&st.ok&&es.ok&&
+  r.core.pluginSnapshot('boom').enabled===false&&r.core.state==='STOPPED');}
+// AC10 Reset/切换/断连插件状态正确
+{const r=rig();r.send('Enable');r.driveTo(1.0);
+ r.armTo({reach:2.0,height:0.45,lateral:0});r.send('Gripper',{action:'close'});
+ const attempts=r.task.graspAttempts;
+ r.core.onDisconnect();r.steps(5);
+ const keptDisc=r.sim.holding&&r.world.cube.held;
+ r.core.onReconnect();r.feed();
+ const swHold=r.core.switchTo(surveyCarrier());
+ r.send('EStop');r.steps(30);const rs=r.send('Reset');
+ const keptReset=r.task.graspAttempts===attempts&&r.sim.holding;
+ // 释放后切换无臂再切回有臂：插件禁用/恢复，任务状态保留
+ r.core.dispatchCommand(P.command('AcquireControl',
+  {ownerId:'local-manual',ttlMs:600000},r.now,1000));
+ r.send('Enable');r.feed();r.send('Gripper',{action:'open'});r.steps(30);
+ const simBack=r.sim;
+ const sw1=r.core.switchTo(surveyCarrier());
+ const disOk=r.core.pluginSnapshot('manipulation').enabled===false;
+ const sw2=r.core.switchTo(simBack);
+ const reOk=r.core.pluginSnapshot('manipulation').enabled===true;
+ check('V5-AC10','plugin state survives disconnect/Reset, switch disable/restore',
+  keptDisc&&!swHold.ok&&rs.ok&&keptReset&&sw1.ok&&disOk&&sw2.ok&&reOk&&
+  r.task.graspAttempts===attempts);}
+// AC11 Node/HTML 差分
+{const clock={now:0};
+ const ncore=new ControlCore({now:()=>clock.now});allCores.push(ncore);
+ const nsim=new SimCarrier('R-02');ncore.attach(nsim);
+ const npl=installTransportPlugins(ncore);
+ const page=loadPageAdapters(clock);const pcore=new page.ControlCore(()=>{});
+ pageCores.push(pcore);const pad=new page.SixWheelArmAdapter();
+ pcore.attach(pad);const ppl=page.installTransportPlugins(pcore);
+ const nOut=[],pOut=[];let seq=0;
+ const step=(action,params,intent)=>{
+  clock.now+=10;seq++;
+  const nr=ncore.dispatchCommand(P.command(action,params,clock.now,1000,'v5-'+seq));
+  nOut.push([nr.ok,nr.code]);
+  intent.id='v5-'+seq;intent.issuedAt=clock.now;intent.expiry=clock.now+1000;
+  const pok=pcore.dispatch(intent);
+  pOut.push([pok,pok?(pcore.lastRejection&&pcore.lastRejection.type===intent.type&&
+    pcore.lastRejection.code?pcore.lastRejection.code:0):pcore.lastRejection.code]);};
+ ncore.onTelemetry(nsim.telemetry());pcore.feedTelemetry();
+ step('Enable',{},page.Intent.simple('Enable'));
+ ncore.onTelemetry(nsim.telemetry());pcore.feedTelemetry();
+ step('Gripper',{action:'close'},page.Intent.gripper('close'));
+ step('ResetTask',{},page.Intent.simple('ResetTask'));
+ step('ForceResetTask',{confirm:true},page.Intent.forceResetTask());
+ step('Gripper',{action:'crush'},page.Intent.gripper('crush'));
+ const nTask=[npl.transport.state.farRejects,npl.transport.state.forcedResets];
+ const pTask=[ppl.transport.state.farRejects,ppl.transport.state.forcedResets];
+ check('V5-AC11','Node/HTML plugin differential outcomes+task state identical',
+  JSON.stringify(nOut)===JSON.stringify(pOut)&&
+  JSON.stringify(nTask)===JSON.stringify(pTask)&&nTask[0]===0&&nTask[1]===1,
+  'node='+JSON.stringify(nOut)+' page='+JSON.stringify(pOut));}
+// AC12 V0.4 回归全过（239 项含其后 M10 3 项，此处已跑 236）
+check('V5-AC12','V0.4 regression suite all passing so far (239 incl. M10 below)',
+ fail===0&&pass>=236,'pass='+pass+' fail='+fail);
 
 // ===== M10 metrics integrity =====
 const invariantViolations=allCores.concat(pageCores).reduce((a,c)=>a+c.violations,0);

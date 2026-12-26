@@ -29,7 +29,11 @@ class SimCarrier{
  setArmPose(p){this.pose=p;}
  setFault(c){this.fault=c;} clearFault(){this.fault=null;}
  freezeActuators(){if(this.capabilities.arm){this.armTarget={...this.armActual};this.gripperTarget=this.gripper;}}
- resetManipulation(){this.holding=false;
+ // 姿态预设归载体适配器（能力声明），核心只按名查目标。
+ poseTarget(pose){return{stow:{reach:1.2,height:2.3,lateral:0},
+  cruise:{reach:1.5,height:1.9,lateral:0},reach:{reach:2.3,height:1.2,lateral:0},
+  grab:{reach:2.0,height:0.45,lateral:0}}[pose]||null;}
+ resetActuators(){this.holding=false;
   if(this.capabilities.arm){this.gripperTarget=0;this.gripper=0;
    this.armTarget={reach:1.2,height:2.3,lateral:0};}}
  step(dt){
@@ -65,15 +69,16 @@ class SimCarrier{
   return telemetry(++this.seq,'sim',{x:this.x,z:this.z,heading:this.heading},this.holding,extra);}
 }
 if(require.main===module){
- const {ControlCore,World}=require('../core/control-core');
+ const {ControlCore}=require('../core/control-core');
+ const {installTransportPlugins}=require('../plugins/compose');
  const {command}=require('../core/protocol');
  let now=0;const core=new ControlCore({now:()=>now});
- const sim=new SimCarrier('R-02');core.attachWorld(new World());core.attach(sim);
+ const sim=new SimCarrier('R-02');core.attach(sim);installTransportPlugins(core);
  core.onTelemetry(sim.telemetry());
  const send=(a,p={},ttl=1000)=>core.dispatchCommand(command(a,p,now,ttl));
  send('Enable');
  console.log('simulator demo: drive forward 2s');
- for(let i=0;i<40;i++){now+=50;send('Move',{throttle:0.6,steer:0});sim.step(0.05);core.tick(now);core.updateWorld(0.05);core.onTelemetry(sim.telemetry());}
+ for(let i=0;i<40;i++){now+=50;send('Move',{throttle:0.6,steer:0});sim.step(0.05);core.tick(now);core.onTelemetry(sim.telemetry());}
  console.log(JSON.stringify(core.telemetry()),'pos',sim.x.toFixed(2),sim.z.toFixed(2));
  send('Stop');for(let i=0;i<20;i++){now+=50;sim.step(0.05);core.tick(now);core.onTelemetry(sim.telemetry());}
  console.log('stopped actual',sim.actualSpeed.toFixed(2),'stopRecord',JSON.stringify(core.stopRecord));

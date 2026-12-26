@@ -1,6 +1,6 @@
 'use strict';
 // M08: real Web adapter evidence without a browser. Extracts the page's own
-// Intent/world/adapter code from index.html (lines between the Intent layer
+// Intent/plugin/adapter code from index.html (lines between the Intent layer
 // marker and the Three.js presentation marker) and runs it in a vm sandbox
 // with a controllable performance.now. The page's SixWheelArmAdapter (real
 // page physics: accel 2.7, arm rate 1.05 m/s, maxSpeed 4.6, start z=13
@@ -16,7 +16,7 @@ function loadPageAdapters(clock){
  const src=html.slice(start,end);
  const sandbox={performance:{now:()=>clock.now},console};
  vm.createContext(sandbox);
- vm.runInContext(src+'\n;this.__exports={Intent,ManipulationWorld,ControlCore,WheeledAdapter,SixWheelArmAdapter,SurveyAdapter,ARM_POSES};',sandbox);
+ vm.runInContext(src+'\n;this.__exports={Intent,CubeWorld,ControlCore,WheeledAdapter,SixWheelArmAdapter,SurveyAdapter,ARM_POSES,installTransportPlugins,createCubeWorldPlugin,createManipulationPlugin,createTransportTaskPlugin,transportTaskInfo};',sandbox);
  return sandbox.__exports;
 }
 // Protocol wrapper around the page adapter for the canonical core.
@@ -38,7 +38,8 @@ class WebPageCarrier{
  setArmPose(p){this.inner.setArmPose(p);}
  setFault(c){this.inner.setFault(c);} clearFault(){this.inner.clearFault();}
  safeInitialize(){this.inner.safeInitialize();}
- resetManipulation(){this.inner.resetManipulation();}
+ resetActuators(){this.inner.resetActuators();}
+ poseTarget(p){return this.inner.poseTarget?this.inner.poseTarget(p):null;}
  freezeActuators(){this.inner.armTarget={...this.inner.armActual};this.inner.gripperTarget=this.inner.gripper;}
  step(dt){this.inner.step(dt,[]);}
  telemetry(){const t=this.inner.telemetry();

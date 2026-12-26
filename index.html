@@ -483,17 +483,6 @@ var Intent = {
   withSource: function(intent,lease){ intent.source={ownerId:lease.ownerId,
     leaseId:lease.leaseId,generation:lease.generation}; return intent; }
 };
-/* V0.2 作业世界：方块 / 作业区 / 放置区。属于环境，不属于某个载体；
-   中枢用它做抓取与放置判定，适配器只报告末端与夹爪实测。 */
-function ManipulationWorld(){
-  this.cubeStart={x:0,z:3};
-  this.workZone={x:0,z:3,r:4.6};
-  this.dropZone={x:0,z:-7,r:1.7};
-  this.reset();
-}
-ManipulationWorld.prototype.reset=function(){
-  this.cube={x:this.cubeStart.x,y:0.3,z:this.cubeStart.z,held:false,falling:false};
-};
 function clamp(v,a,b){ return Math.max(a,Math.min(b,v)); }
 function lerp(a,b,t){ return a+(b-a)*t; }
 
@@ -515,9 +504,8 @@ function ControlCore(onEvent){
   this.lastRejection = null;  // {type, reason, at} 首屏常显
   this._rejKey = ""; this._rejAt = 0;
   this.onEvent = onEvent || function(){};
-  /* V0.2 任务层：世界 + 流程判定都在中枢，UI 不能绕过 */
-  this.world = null;
-  this.task = null;
+  /* V0.5 插件宿主：业务在插件里，核心只留通用件 */
+  this.plugins=new Map(); this.pluginActions=new Map();
   /* 协议/会话/遥测门（与 canonical core 同步） */
   this.sessionCounter=0; this.sessionId=null; this.lastSeq=-1;
   this.lastTelemetryAt=null; this.lastTelemetryReceivedAt=null;
@@ -536,7 +524,6 @@ function ControlCore(onEvent){
   this.lease=null; this.pendingHandover=null; this.leaseGeneration=0;
   this.arbitrationEvents=[]; this._arbClockHigh=-Infinity;
   this.handoverTimeoutMs=3000; this.manualLeaseTtlMs=600000;
-  this._resetTaskStats();
 }
 /* R5：每次新锁存生成新代际+nonce，旧 Reset 绑定随即失效。 */
 ControlCore.prototype._mintLatch=function(){
@@ -545,12 +532,207 @@ ControlCore.prototype._mintLatch=function(){
     ((globalThis.crypto&&crypto.randomUUID)?crypto.randomUUID()
      :Math.random().toString(36).slice(2)+Date.now().toString(36));
 };
-ControlCore.prototype._resetTaskStats=function(){
-  this.task={complete:false, startedAt:0, finishedMs:0,
-    graspAttempts:0, emptyGrasps:0, farRejects:0, releases:0, forcedResets:0,
-    lastPlacement:null, lastEvent:"任务待开始"};
+/* ===== V0.5 插件宿主（与 Node core 同步）=====
+   业务插件只能注册指令、读受控快照、提交执行请求、维护自己状态；
+   不能改状态机/租约/锁存/目标/遥测/去重。执行仍经核心裁决。 */
+ControlCore.prototype.registerPlugin=function(plugin){
+  if(!plugin||typeof plugin.name!=="string"||!plugin.name||
+     !plugin.actions||typeof plugin.actions!=="object")
+    return {ok:false,code:1011,reason:"plugin needs name + actions"};
+  if(this.plugins.has(plugin.name))
+    return {ok:false,code:1011,reason:"plugin already registered "+plugin.name};
+  var CORE={Enable:1,Disable:1,Stop:1,EStop:1,Reset:1,Move:1,SetArmPose:1,
+    SetArmTarget:1,AcquireControl:1,RenewControl:1,ReleaseControl:1};
+  for(var action in plugin.actions){
+    if(CORE[action]||this.pluginActions.has(action))
+      return {ok:false,code:1011,reason:"action collision "+action};
+    if(!plugin.actions[action]||typeof plugin.actions[action].execute!=="function")
+      return {ok:false,code:1011,reason:"action "+action+" needs execute()"};
+  }
+  if(typeof plugin.requires==="function"&&this.adapter&&
+     !plugin.requires(this.adapter.capabilities))
+    return {ok:false,code:1003,
+      reason:"carrier capability does not satisfy plugin "+plugin.name};
+  var entry={plugin:plugin,enabled:true};
+  this.plugins.set(plugin.name,entry);
+  for(var a2 in plugin.actions) this.pluginActions.set(a2,entry);
+  this._pluginHook(entry,"registered");
+  return {ok:true,code:0,detail:"plugin registered "+plugin.name};
 };
-ControlCore.prototype.attachWorld=function(world){ this.world=world; };
+ControlCore.prototype.disablePlugin=function(name){
+  var entry=this.plugins.get(name);
+  if(!entry) return {ok:false,code:1003,reason:"unknown plugin "+name};
+  if(entry.enabled){
+    entry.enabled=false;
+    this._stopAll("plugin-disabled");
+    if(this.state==="ACTIVE") this.state="READY";
+    this._pluginHook(entry,"disabled");
+  }
+  return {ok:true,code:0,detail:"plugin disabled "+name};
+};
+ControlCore.prototype.enablePlugin=function(name){
+  var entry=this.plugins.get(name);
+  if(!entry) return {ok:false,code:1003,reason:"unknown plugin "+name};
+  if(typeof entry.plugin.requires==="function"&&this.adapter&&
+     !entry.plugin.requires(this.adapter.capabilities))
+    return {ok:false,code:1003,
+      reason:"carrier capability does not satisfy plugin "+name};
+  entry.enabled=true; entry.capabilityDisabled=false; this._pluginHook(entry,"enabled");
+  return {ok:true,code:0,detail:"plugin enabled "+name};
+};
+ControlCore.prototype.pluginSnapshot=function(name){
+  var entry=this.plugins.get(name);
+  if(!entry) return null;
+  var snap=null;
+  try{ snap=typeof entry.plugin.snapshot==="function"?entry.plugin.snapshot():null; }
+  catch(e){ snap={error:String(e&&e.message||e)}; }
+  return {name:name,enabled:entry.enabled,snapshot:snap};
+};
+ControlCore.prototype._pluginSnapshot=function(){
+  var a=this.adapter;
+  var snap={now:performance.now(),state:this.state,connected:this.connected,
+    estop:this.estop,fault:!!this.fault,canOperate:this.canOperate(),
+    telemetryFresh:this.telemetryFresh(),
+    leaseOwner:this.lease?this.lease.ownerId:null,
+    carrier:a?{id:a.id,
+      capabilities:JSON.parse(JSON.stringify(a.capabilities)),
+      x:a.x,z:a.z,heading:a.heading,actualSpeed:this._adapterSpeed(),
+      armActual:a.armActual?{reach:a.armActual.reach,height:a.armActual.height,
+        lateral:a.armActual.lateral}:null,
+      armTarget:a.armTarget?{reach:a.armTarget.reach,height:a.armTarget.height,
+        lateral:a.armTarget.lateral}:null,
+      gripper:a.gripper,gripperTarget:a.gripperTarget,
+      holding:!!a.holding}:null,
+    endEffector:this.endEffectorWorld(),
+    armPending:this._armPending(),gripperPending:this._gripperPending()};
+  return Object.freeze(snap);
+};
+ControlCore.prototype._pluginCtx=function(intent){
+  var core=this;
+  return Object.freeze({
+    now:performance.now(),
+    snapshot:function(){ return core._pluginSnapshot(); },
+    ok:function(detail,code){ return {ok:true,code:code||0,detail:detail}; },
+    reject:function(code,reason){ return {ok:false,code:code,reason:reason}; },
+    emit:function(kind,msg){ core.emit(kind,msg); },
+    requestActuator:function(req){
+      var a=core.adapter;
+      if(!core.canOperate())
+        return {ok:false,code:1004,reason:"actuator frozen in "+core.state};
+      if(!req||req.channel!=="gripper")
+        return {ok:false,code:1003,reason:"unknown actuator channel"};
+      if(!a.capabilities.arm||a.capabilities.gripper===false)
+        return {ok:false,code:1003,reason:a.id+" no gripper"};
+      if(typeof req.target!=="number"||!(req.target>=0&&req.target<=1))
+        return {ok:false,code:1011,reason:"gripper target in [0,1]"};
+      if(core._requireTelemetry(intent||{type:"PluginActuator"}))
+        return {ok:false,code:1012,
+          reason:"no fresh valid telemetry, motion refused"};
+      a.gripperTarget=req.target;
+      core.gripperDeadline=performance.now()+1500;
+      core._noteMotionResumed("Gripper");
+      return {ok:true,code:0,detail:"gripper target "+req.target};
+    },
+    requestHolding:function(held){
+      var a=core.adapter;
+      if(!a||!a.capabilities.arm)
+        return {ok:false,code:1003,reason:"no arm carrier"};
+      a.holding=!!held;
+      return {ok:true,code:0,detail:"holding="+!!held};
+    },
+    requestSafetyStop:function(reason){
+      core._stopAll(reason||"plugin-stop");
+      core._supersedeStopConfirmations("plugin-reset");
+      if(core.state==="ACTIVE") core.state="READY";
+      return {ok:true,code:0,detail:"stopped"};
+    },
+    requestActuatorReset:function(opts){
+      opts=opts||{};
+      var a=core.adapter;
+      if(a&&typeof a.resetActuators==="function") a.resetActuators();
+      if(opts.freeze) core._freezeActuators();
+      else{ core.armDeadline=0; core.gripperDeadline=0; }
+      return {ok:true,code:0,detail:"actuators reset"};
+    },
+    supersedeStopConfirmations:function(reason){
+      core._supersedeStopConfirmations(reason||"plugin-reset");
+      return {ok:true,code:0,detail:"stop confirmations superseded"};
+    }
+  });
+};
+ControlCore.prototype._pluginHook=function(entry,type){
+  if(!entry.enabled&&type!=="disabled") return;
+  try{
+    if(typeof entry.plugin.onEvent==="function")
+      entry.plugin.onEvent(type,this._pluginCtx(null));
+  }catch(e){ this._pluginFault(entry,e); }
+};
+ControlCore.prototype.updatePlugins=function(dtMs){
+  var self=this;
+  this.plugins.forEach(function(entry){
+    if(!entry.enabled||typeof entry.plugin.onTick!=="function") return;
+    try{ entry.plugin.onTick(self._pluginCtx(null),dtMs/1000); }
+    catch(e){ self._pluginFault(entry,e); }
+  });
+};
+ControlCore.prototype._notifyPlugins=function(type){
+  var self=this;
+  this.plugins.forEach(function(entry){ self._pluginHook(entry,type); });
+};
+ControlCore.prototype._pluginFault=function(entry,e){
+  entry.enabled=false;
+  this.lastRejection={type:"Plugin:"+entry.plugin.name,code:1023,
+    reason:"plugin fault, disabled: "+(e&&e.message||e),at:performance.now()};
+  this._stopAll("plugin-error");
+  if(this.state==="ACTIVE") this.state="READY";
+};
+ControlCore.prototype._dispatchPlugin=function(entry,intent){
+  if(!entry.enabled)
+    return this.reject(intent,entry.capabilityDisabled
+      ?"UNSUPPORTED 载体能力不满足插件 "+entry.plugin.name
+      :"插件已禁用 "+entry.plugin.name,
+      entry.capabilityDisabled?1003:1022);
+  var def=entry.plugin.actions[intent.type];
+  try{
+    if(typeof def.validate==="function"){
+      var v=def.validate(intent);
+      if(!v||!v.ok)
+        return this.reject(intent,(v&&v.reason)||"plugin params invalid",
+          (v&&v.code)||1011);
+    }
+    var res=def.execute(this._pluginCtx(intent),intent,intent);
+    if(!res||typeof res.ok!=="boolean")
+      throw new Error("plugin action returned no result");
+    if(res.ok){ if(res.detail) this.emit("sys",res.detail); return true; }
+    return this.reject(intent,res.reason||res.detail||"plugin rejected",res.code);
+  }catch(e){
+    this._pluginFault(entry,e);
+    return this.reject(intent,
+      "插件异常已禁用、载体已停："+(e&&e.message||e),1023);
+  }
+};
+ControlCore.prototype._enforcePluginCapabilities=function(){
+  if(!this.adapter) return;
+  var self=this;
+  Array.from(this.plugins.values()).forEach(function(entry){
+    if(typeof entry.plugin.requires!=="function") return;
+    if(entry.enabled&&!entry.plugin.requires(self.adapter.capabilities)){
+      entry.capabilityDisabled=true;
+      self.disablePlugin(entry.plugin.name);
+    }else if(!entry.enabled&&entry.capabilityDisabled&&
+       entry.plugin.requires(self.adapter.capabilities))
+      self.enablePlugin(entry.plugin.name);
+  });
+};
+ControlCore.prototype.endEffectorWorld=function(){
+  var a=this.adapter;
+  if(!a||!a.armActual) return null;
+  var fx=Math.sin(a.heading), fz=Math.cos(a.heading);
+  var rx=Math.cos(a.heading), rz=-Math.sin(a.heading);
+  return {x:a.x+fx*a.armActual.reach+rx*a.armActual.lateral,
+          y:a.armActual.height,
+          z:a.z+fz*a.armActual.reach+rz*a.armActual.lateral};
+};
 /* ===== V0.4 控制权仲裁（与 Node core 同步）===== */
 ControlCore.prototype._arbNow=function(now){
   now=(now===undefined?performance.now():now);
@@ -838,6 +1020,7 @@ ControlCore.prototype.attach = function(adapter){
   else this.state = "OFFLINE";
   if(this.state==="OFFLINE")
     this._grantLease("local-manual",this.manualLeaseTtlMs,this._arbNow(),"attach");
+  this._enforcePluginCapabilities(); this._notifyPlugins("attached");
   return true;
 };
 ControlCore.prototype._freezeArm=function(){
@@ -972,7 +1155,7 @@ ControlCore.prototype._checkActualStop=function(sample){
   var a=this.adapter, now=performance.now(), self=this;
   this.stopHistory.forEach(function(r){
     /* 终局生命周期：恢复运动/会话结束/任务重置后，旧记录不复活 */
-    if(r.supersededBy&&/^(motion-resumed:|session-ended|task-reset)/
+    if(r.supersededBy&&/^(motion-resumed:|session-ended|plugin-reset)/
         .test(r.supersededBy)) return;
     if(r.actualStoppedAt!==null&&r.feedbackConfirmedAt!==null) return;
     var sameBinding=!!a&&r.carrierId===a.id&&r.sessionId===self.sessionId;
@@ -1038,6 +1221,7 @@ ControlCore.prototype.onDisconnect=function(){
   this._cancelPending("disconnect"); this._revokeLease("disconnect",false);
   this._stopAll("disconnect");
   if(this.state==="ACTIVE") this.state="READY";
+  this._notifyPlugins("disconnect");
 };
 ControlCore.prototype.onReconnect=function(){
   this.connected=true;
@@ -1046,10 +1230,11 @@ ControlCore.prototype.onReconnect=function(){
   if(this.estop) this.state="STOPPED";
   else if(this.fault) this.state="FAULT";
   else if(this.state==="ACTIVE") this.state="READY";
+  this._notifyPlugins("reconnect");
 };
 /* 独立不变量监测（与 canonical core 同步）：违规按 episode 计数，
    与测试断言失败分离。类别：锁存/断连下残留指令、遥测许可异常、
-   重复执行、执行器越界/超期、持有与世界不一致。 */
+   重复执行、执行器越界/超期、插件业务不变量。 */
 ControlCore.prototype.checkInvariants=function(now){
   now=(now===undefined?performance.now():now);
   var a=this.adapter, breaches=[];
@@ -1093,10 +1278,14 @@ ControlCore.prototype.checkInvariants=function(now){
     breaches.push("actuator-overdue:arm");
   if(this.gripperDeadline&&now>this.gripperDeadline+250&&this._gripperPending())
     breaches.push("actuator-overdue:gripper");
-  if(a&&this.world){
-    if(!!a.holding!==!!this.world.cube.held) breaches.push("holding-world-mismatch");
-    if(a.holding&&this.world.cube.falling) breaches.push("holding-world-falling");
-  }
+  var self2=this;
+  this.plugins.forEach(function(entry){
+    if(!entry.enabled||typeof entry.plugin.invariantBreaches!=="function") return;
+    try{
+      entry.plugin.invariantBreaches(self2._pluginSnapshot())
+        .forEach(function(b){ if(typeof b==="string") breaches.push(b); });
+    }catch(e){ breaches.push("plugin-invariant-error:"+entry.plugin.name); }
+  });
   var fresh=0, self=this;
   breaches.forEach(function(b){
     if(!self._invariantActive.has(b)){
@@ -1120,12 +1309,30 @@ ControlCore.prototype.checkInvariants=function(now){
   return fresh;
 };
 ControlCore.prototype._validateIntent=function(intent){
-  var KNOWN={Enable:1,Disable:1,Stop:1,EStop:1,Reset:1,Move:1,SetArmPose:1,SetArmTarget:1,Gripper:1,ResetTask:1,ForceResetTask:1,AcquireControl:1,RenewControl:1,ReleaseControl:1};
+  var KNOWN={Enable:1,Disable:1,Stop:1,EStop:1,Reset:1,Move:1,SetArmPose:1,SetArmTarget:1,AcquireControl:1,RenewControl:1,ReleaseControl:1};
   if(!intent||typeof intent!=="object") return "指令非对象";
   if(intent.kind!=="Command") return "kind 必须为 Command";
   if(intent.version!==3) return "不支持的协议版本 "+intent.version;
   if(typeof intent.id!=="string"||!intent.id||intent.id.length>128) return "指令 id 非法";
-  if(!KNOWN[intent.type]) return "未知指令类型 "+intent.type;
+  if(!KNOWN[intent.type]&&!this.pluginActions.has(intent.type)) return "未知指令类型 "+intent.type;
+  var pluginEntry0=this.pluginActions.get(intent.type);
+  if(pluginEntry0){
+    if(!pluginEntry0.enabled)
+      return {msg:pluginEntry0.capabilityDisabled
+        ?"UNSUPPORTED 载体能力不满足插件 "+pluginEntry0.plugin.name
+        :"插件已禁用 "+pluginEntry0.plugin.name,
+        code:pluginEntry0.capabilityDisabled?1003:1022};
+    var def0=pluginEntry0.plugin.actions[intent.type];
+    if(typeof def0.validate==="function"){
+      var pv;
+      try{ pv=def0.validate(intent); }
+      catch(e){ this._pluginFault(pluginEntry0,e);
+        return {msg:"插件校验异常已禁用",code:1023}; }
+      if(!pv||!pv.ok)
+        return {msg:(pv&&pv.reason)||"plugin params invalid",
+          code:(pv&&pv.code)||1011};
+    }
+  }
   if(typeof intent.issuedAt!=="number"||!Number.isFinite(intent.issuedAt)||
      typeof intent.expiry!=="number"||!Number.isFinite(intent.expiry)) return "issuedAt/expiry 必须有限数";
   if(intent.expiry<=intent.issuedAt||intent.expiry-intent.issuedAt>60000) return "expiry/TTL 非法";
@@ -1138,8 +1345,6 @@ ControlCore.prototype._validateIntent=function(intent){
     if(!fin(t.reach,-10,10)||!fin(t.height,-10,10)||!fin(t.lateral,-10,10)) return "末端目标参数非法";
   }
   if(intent.type==="SetArmPose"&&(typeof intent.pose!=="string"||!intent.pose||intent.pose.length>32)) return "pose 非法";
-  if(intent.type==="Gripper"&&intent.action!=="close"&&intent.action!=="open") return "夹爪动作非法";
-  if(intent.type==="ResetTask"&&intent.force!==undefined&&typeof intent.force!=="boolean") return "force 必须为 boolean";
   if(intent.type==="Reset"){
     if(intent.confirm!==undefined&&typeof intent.confirm!=="boolean") return "confirm 必须为 boolean";
     if(intent.latchGen!==undefined&&(!Number.isInteger(intent.latchGen)||intent.latchGen<0)) return "latchGen 非法";
@@ -1147,7 +1352,6 @@ ControlCore.prototype._validateIntent=function(intent){
        (typeof intent.resetNonce!=="string"||!intent.resetNonce||intent.resetNonce.length>128))
       return "resetNonce 非法";
   }
-  if(intent.type==="ForceResetTask"&&intent.confirm!==true) return "ForceResetTask 需要 confirm:true";
   if(intent.source!==undefined){
     if(!intent.source||typeof intent.source!=="object") return "source 必须为对象";
     if(typeof intent.source.ownerId!=="string"||!intent.source.ownerId) return "source.ownerId 非法";
@@ -1264,13 +1468,14 @@ ControlCore.prototype.dispatch = function(intent){
 };
 ControlCore.prototype._dispatchSwitch = function(intent){
   var s = this.state;
+  var pluginEntry=this.pluginActions.get(intent.type);
+  if(pluginEntry) return this._dispatchPlugin(pluginEntry,intent);
   switch(intent.type){
     case "Enable":
       if(s==="STOPPED" || this.estop) return this.reject(intent,"急停锁存未解除：先停稳复位（Reset→OFFLINE），再 Enable");
       if(s==="FAULT" || this.fault) return this.reject(intent,"故障锁存未解除：先停稳复位（Reset→OFFLINE），再 Enable");
       if(s!=="OFFLINE") return this.reject(intent,"非法转换："+s+" 不能 Enable（仅 OFFLINE→READY）");
-      this.state="READY"; this._zeroCmd();
-      if(!this.task.complete && !this.task.startedAt) this.task.startedAt=performance.now();
+      this.state="READY"; this._zeroCmd(); this._notifyPlugins("enabled");
       this.emit("sys","Enable → READY，载体 "+this.adapter.id+" 就绪"); return true;
     case "Disable":
       if(s==="STOPPED" || s==="FAULT")
@@ -1291,7 +1496,7 @@ ControlCore.prototype._dispatchSwitch = function(intent){
       if(s==="STOPPED") return this.reject(intent,"急停已锁存，无需重复触发");
       this._cancelPending("estop"); this._revokeLease("estop",false);
       this.estop=true; this.state="STOPPED"; this._mintLatch(); this._stopAll("estop");
-      if(this.adapter) this.adapter.halted=true;   // 全停：驱动+机械臂+夹爪一起冻结，持有不脱落
+      if(this.adapter) this.adapter.halted=true; this._notifyPlugins("estop");   // 全停：驱动+机械臂+夹爪一起冻结，持有不脱落
       this.emit("rej","⛔ E-STOP 急停全停锁存 → STOPPED（驱动/机械臂/夹爪全冻结，持有保持；普通指令/切换/Disable 均不可绕过）"); return true;
     case "Reset":
       if(s!=="FAULT" && s!=="STOPPED")
@@ -1307,6 +1512,7 @@ ControlCore.prototype._dispatchSwitch = function(intent){
       this._cancelPending("reset"); this._revokeLease("reset",false); /* Reset 不自动授权 */
       this._stopAll("reset"); this.state="OFFLINE";
       this._newSession(this.adapter,"session-ended:reset");
+      this._notifyPlugins("reset");
       this.emit("sys","复位完成 → OFFLINE（须重新 Enable 才能操作）"); return true;
     case "SetArmPose": {
       if(s!=="READY" && s!=="ACTIVE")
@@ -1317,10 +1523,9 @@ ControlCore.prototype._dispatchSwitch = function(intent){
       if(this._requireTelemetry(intent)) return false;
       if(cap.arm){
         /* 机械臂姿态预设 = 末端目标预设，仍走同一条校验路径 */
-        var preset={stow:{reach:1.2,height:2.3,lateral:0},
-                    cruise:{reach:1.5,height:1.9,lateral:0},
-                    reach:{reach:2.3,height:1.2,lateral:0},
-                    grab:{reach:2.0,height:0.45,lateral:0}}[intent.pose];
+        var preset=typeof this.adapter.poseTarget==="function"
+          ?this.adapter.poseTarget(intent.pose):null;
+        if(!preset) return this.reject(intent,"UNSUPPORTED "+this.adapter.id+" 无姿态目标 "+intent.pose,1003);
         var sub=Intent.armTarget(preset); sub.source=intent.source; return this.dispatch(sub);
       }
       this.adapter.setArmPose(intent.pose);
@@ -1350,43 +1555,6 @@ ControlCore.prototype._dispatchSwitch = function(intent){
       this._noteMotionResumed("SetArmTarget");
       return true;
     }
-    case "Gripper": {
-      var gr=this._gripper(intent);
-      if(gr) this._noteMotionResumed("Gripper");
-      return gr;
-    }
-    case "ResetTask": {
-      if(intent.force) return this.reject(intent,"强制重置必须走 ForceResetTask confirm:true");
-      if(s==="STOPPED"||s==="FAULT")
-        return this.reject(intent,"锁存状态 "+s+" 禁止任务重置绕过：先停稳复位");
-      if(this.adapter && this.adapter.holding)
-        return this.reject(intent,"持有方块时禁止任务重置：先释放到放置区");
-      if(this.world && this.world.cube.held)
-        return this.reject(intent,"方块被持有，禁止任务重置");
-      if(this._armPending())
-        return this.reject(intent,"机械臂/夹爪运动中，禁止任务重置");
-      if(this.adapter && Math.abs(this.adapter.telemetry().actualSpeed)>0.15)
-        return this.reject(intent,"载体未停稳，拒绝任务重置");
-      this._supersedeStopConfirmations("task-reset");
-      if(this.world) this.world.reset();
-      if(this.adapter) this.adapter.resetManipulation();
-      this._resetTaskStats();
-      this.emit("sys","任务重置：方块回作业区、夹爪张开、持有清除，重新开始搬运");
-      return true;
-    }
-    case "ForceResetTask": {
-      if(s==="STOPPED"||s==="FAULT")
-        return this.reject(intent,"锁存状态 "+s+" 禁止强制任务重置：先停稳复位");
-      this._stopAll("force-reset");
-      this._supersedeStopConfirmations("task-reset");
-      if(this.world) this.world.reset();
-      if(this.adapter) this.adapter.resetManipulation();
-      this._freezeActuators();
-      var forced=this.task.forcedResets+1;
-      this._resetTaskStats(); this.task.forcedResets=forced;
-      this.emit("sys","强制任务重置（显式 confirm）：方块回作业区、持有清除");
-      return true;
-    }
     case "Move": {
       if(s!=="READY" && s!=="ACTIVE")
         return this.reject(intent,"状态 "+s+" 拒绝 Move"+(s==="OFFLINE"?"（先 Enable）":"（锁存未解除）"));
@@ -1403,136 +1571,6 @@ ControlCore.prototype._dispatchSwitch = function(intent){
     }
   }
   return this.reject(intent,"未知指令类型");
-};
-/* ---- V0.2 抓取 / 释放 / 任务判定 ----
-   抓取包络：夹爪实际位置到方块中心 ≤0.60m 成功持有；
-   0.60~1.00m 夹爪闭合但抓空（持有=false，明确反馈）；
-   >1.00m 直接拒绝，夹爪保持张开。行驶中禁止抓取/释放。 */
-ControlCore.prototype.gripperWorld=function(){
-  var a=this.adapter;
-  if(!a || !a.armActual) return null;
-  var fx=Math.sin(a.heading), fz=Math.cos(a.heading);
-  var rx=Math.cos(a.heading), rz=-Math.sin(a.heading);
-  return {x:a.x+fx*a.armActual.reach+rx*a.armActual.lateral,
-          y:a.armActual.height,
-          z:a.z+fz*a.armActual.reach+rz*a.armActual.lateral};
-};
-ControlCore.prototype.cubeDistance=function(){
-  if(!this.world) return Infinity;
-  var g=this.gripperWorld(); if(!g) return Infinity;
-  var c=this.world.cube;
-  return Math.hypot(g.x-c.x,g.y-c.y,g.z-c.z);
-};
-ControlCore.prototype._gripper=function(intent){
-  var s=this.state, a=this.adapter;
-  if(s!=="READY" && s!=="ACTIVE")
-    return this.reject(intent,"状态 "+s+" 拒绝夹爪指令（锁存时夹爪冻结）");
-  if(!a.capabilities.arm||a.capabilities.gripper===false)
-    return this.reject(intent,"UNSUPPORTED "+a.id+" 无机械臂/夹爪，抓取指令拒绝——切到 R-02",1003);
-  if(this._requireTelemetry(intent)) return false;
-  var speed=Math.abs(a.telemetry().actualSpeed);
-  if(intent.action==="close"){
-    if(a.holding) return this.reject(intent,"已持有方块，重复夹紧拒绝（先搬运到放置区再释放）");
-    if(a.gripperTarget>0.5) return this.reject(intent,"夹爪已闭合（空夹），先松开 H 再重新对准抓取");
-    if(speed>0.3) return this.reject(intent,"行驶中禁止抓取（实际速度 "+speed.toFixed(2)+" m/s），停车停稳后再夹紧");
-    if(!this.world) return this.reject(intent,"作业世界未接入");
-    var d=this.cubeDistance();
-    if(d>1.0){
-      this.task.farRejects++;
-      return this.reject(intent,"距离方块 "+d.toFixed(2)+" m，超出抓取包络（≤0.60m 才可抓），远距离抓取拒绝，夹爪保持张开");
-    }
-    this.task.graspAttempts++;
-    a.gripperTarget=1; this.gripperDeadline=performance.now()+1500;
-    if(d<=0.6){
-      a.holding=true; this.world.cube.held=true; this.world.cube.falling=false;
-      this.task.lastEvent="抓取成功（距离 "+d.toFixed(2)+" m），方块已持有";
-      this.emit("sys","✓ 抓取成功：夹爪距方块 "+d.toFixed(2)+" m，持有=true。抬升到搬运位后驶向绿色放置区");
-    }else{
-      a.holding=false; this.task.emptyGrasps++;
-      this.task.lastEvent="抓空（距离 "+d.toFixed(2)+" m），未持有";
-      this.emit("warn","⚠ 抓空：夹爪距方块 "+d.toFixed(2)+" m（>0.60m 包络），夹爪已闭合但持有=false。松开 H，重新对准再抓");
-    }
-    return true;
-  }
-  if(intent.action==="open"){
-    if(a.gripperTarget<0.5 && !a.holding)
-      return this.reject(intent,"夹爪已张开且未持有，无可释放");
-    if(a.holding && speed>0.5)
-      return this.reject(intent,"行驶中禁止释放（实际速度 "+speed.toFixed(2)+" m/s），停车后再松开，避免方块甩出");
-    a.gripperTarget=0; this.gripperDeadline=performance.now()+1500;
-    if(a.holding){
-      a.holding=false;
-      var c=this.world.cube; c.held=false; c.falling=true;
-      this.task.releases++;
-      var dz=this.world.dropZone;
-      var pd=Math.hypot(c.x-dz.x,c.z-dz.z);
-      this.task.lastPlacement={dist:pd,inside:pd<=dz.r};
-      if(pd<=dz.r){
-        this.task.complete=true;
-        this.task.finishedMs=this.task.startedAt?performance.now()-this.task.startedAt:0;
-        this.task.lastEvent="放置成功，任务完成";
-        this.emit("sys","🏁 放置判定通过：方块落在放置区内（距中心 "+pd.toFixed(2)+" m ≤ 半径 "+dz.r+" m），搬运任务完成！用时 "+
-          Math.round(this.task.finishedMs/1000)+"s，抓取尝试 "+this.task.graspAttempts+" 次");
-      }else{
-        this.task.lastEvent="放置偏差 "+pd.toFixed(2)+" m，未进放置区";
-        this.emit("warn","⚠ 放置未达标：方块距放置区中心 "+pd.toFixed(2)+" m（半径 "+dz.r+" m），已脱离夹爪。重新对准抓起再搬运");
-      }
-    }else{
-      this.task.lastEvent="空夹爪已松开，可重新对准";
-      this.emit("","夹爪松开（未持有），可重新对准方块");
-    }
-    return true;
-  }
-  return this.reject(intent,"未知夹爪动作 "+intent.action);
-};
-/* 每帧推进世界：持有时方块随夹爪；释放后自由下落到地面。 */
-ControlCore.prototype.updateWorld=function(dt){
-  if(!this.world) return;
-  var c=this.world.cube, a=this.adapter;
-  if(c.held && a && a.holding){
-    var g=this.gripperWorld();
-    if(g){ c.x=g.x; c.z=g.z; c.y=Math.max(0.3,g.y-0.18); }
-  }else if(c.falling){
-    c.y-=4.5*dt;
-    if(c.y<=0.3){ c.y=0.3; c.falling=false; }
-  }
-};
-ControlCore.prototype.taskInfo=function(){
-  var a=this.adapter, w=this.world;
-  var info={phase:"—",step:0,next:"—",cubeDist:Infinity,dropDist:Infinity,
-            carrierToCube:Infinity,complete:false};
-  if(!a||!w) return info;
-  var c=w.cube;
-  info.cubeDist=this.cubeDistance();
-  info.dropDist=Math.hypot(c.x-w.dropZone.x,c.z-w.dropZone.z);
-  info.carrierToCube=Math.hypot(a.x-c.x,a.z-c.z);
-  info.complete=this.task.complete;
-  if(this.task.complete){
-    info.phase="④ 任务完成 ✓"; info.step=4;
-    info.next="搬运完成：用时 "+Math.round(this.task.finishedMs/1000)+"s，抓取尝试 "+this.task.graspAttempts+
-      " 次（抓空 "+this.task.emptyGrasps+"，远距拒绝 "+this.task.farRejects+"）。点「任务重置」再来一次";
-  }else if(!a.capabilities.arm){
-    info.phase="需切换载体"; info.step=0;
-    info.next="当前 "+a.id+" 无机械臂，切换到 R-02 六轮+机械臂执行搬运任务";
-  }else if(a.holding){
-    if(Math.hypot(a.x-w.dropZone.x,a.z-w.dropZone.z)<=w.dropZone.r+2.2){
-      info.phase="④ 到达放置区 · 释放"; info.step=4;
-      info.next="停车，下降末端后按 H /「松开释放」，方块落入绿圈即判定通过";
-    }else{
-      info.phase="③ 搬运中 · 持有方块"; info.step=3;
-      info.next="保持搬运位（抬升），驾驶到绿色放置区（方块距区中心 "+info.dropDist.toFixed(1)+" m），避开货箱锥桶";
-    }
-  }else if(info.carrierToCube<=w.workZone.r){
-    info.phase="② 作业区内 · 对准抓取"; info.step=2;
-    info.next=a.gripperTarget>0.5
-      ? "夹爪空闭合中：按 H 松开，微调末端到夹爪距方块 ≤0.60m 再按 G"
-      : "停车停稳，微调末端（前伸/下降/横移）使夹爪距方块 ≤0.60m（当前 "+
-        (isFinite(info.cubeDist)?info.cubeDist.toFixed(2):"—")+" m），按 G /「夹紧抓取」";
-  }else{
-    info.phase="① 进入作业区"; info.step=1;
-    info.next="启动后驾驶 R-02 前往橙色方块作业区（载体距方块 "+info.carrierToCube.toFixed(1)+" m），在方块前约 2m 停车";
-  }
-  return info;
 };
 /* 载体切换交接协议（中枢级，不可由 UI 绕过，与 Node core 统一 R7）：
    ① 无载体/同载体/故障锁存/持有时拒绝，无冻结副作用；
@@ -1592,6 +1630,7 @@ ControlCore.prototype.switchTo = function(next){
     this.state="OFFLINE";
     this.emit("sys","载体切换 → "+next.capabilities.label+"：旧载体已停、新载体安全初始（OFFLINE，须 Enable）");
   }
+  this._enforcePluginCapabilities(); this._notifyPlugins("carrier-switch");
   return true;
 };
 /* 输入丢失统一入口：失焦 / 页面隐藏 / 设备断开 / 退出 XR / 摇杆取消。
@@ -1636,6 +1675,8 @@ ControlCore.prototype.tick = function(now){
   if(this.canOperate()&&this.gripperDeadline&&now>this.gripperDeadline&&this._gripperPending()){
     this._freezeGripper(); this.emit("warn","夹爪目标期限超时 → 夹爪冻结于实际位置");
   }
+  var dtMs=this._lastTickNow===undefined?0:Math.max(0,now-this._lastTickNow);
+  this._lastTickNow=now; this.updatePlugins(dtMs);
   this._checkActualStop(null);
 };
 ControlCore.prototype.reject = function(intent,why,code){
@@ -1648,6 +1689,283 @@ ControlCore.prototype.reject = function(intent,why,code){
   return false;
 };
 ControlCore.prototype.emit = function(kind,msg){ this.onEvent(kind,msg); };
+
+/* ===== V0.5 业务插件（页面镜像，与 plugins/ 同步）=====
+   方块世界 / 抓取判定 / 搬运任务全部在此，核心不认识这些概念。 */
+function CubeWorld(){
+  this.cubeStart={x:0,z:3};
+  this.workZone={x:0,z:3,r:4.6};
+  this.dropZone={x:0,z:-7,r:1.7};
+  this.reset();
+}
+CubeWorld.prototype.reset=function(){
+  this.cube={x:this.cubeStart.x,y:0.3,z:this.cubeStart.z,held:false,falling:false};
+};
+CubeWorld.prototype.update=function(dt,snap){
+  var c=this.cube;
+  if(c.held&&snap.carrier&&snap.carrier.holding&&snap.endEffector){
+    var g=snap.endEffector;
+    c.x=g.x; c.z=g.z; c.y=Math.max(0.3,g.y-0.18);
+  }else if(c.falling){
+    c.y-=4.5*dt;
+    if(c.y<=0.3){ c.y=0.3; c.falling=false; }
+  }
+};
+function createCubeWorldPlugin(world){
+  world=world||new CubeWorld();
+  var lastTick=null;
+  return {name:"cube-world",world:world,actions:{},
+    snapshot:function(){ return {cube:{x:world.cube.x,y:world.cube.y,z:world.cube.z,
+      held:world.cube.held,falling:world.cube.falling},
+      cubeStart:world.cubeStart,workZone:world.workZone,dropZone:world.dropZone}; },
+    onTick:function(ctx,dtSec){
+      var snap=ctx.snapshot();
+      var dt=dtSec!==undefined?dtSec
+        :(lastTick===null?0:Math.max(0,(ctx.now-lastTick)/1000));
+      lastTick=ctx.now;
+      if(dt>0) world.update(dt,snap);
+    }};
+}
+function createManipulationPlugin(opts){
+  var world=opts.world, record=opts.record;
+  var stats={graspAttempts:0,emptyGrasps:0,farRejects:0,releases:0};
+  function emit(e){ return record?record(e):undefined; }
+  function cubeDistance(snap){
+    var g=snap.endEffector; if(!g) return Infinity;
+    var c=world.cube;
+    return Math.hypot(g.x-c.x,g.y-c.y,g.z-c.z);
+  }
+  return {name:"manipulation",stats:stats,cubeDistance:cubeDistance,
+    requires:function(cap){ return !!(cap&&cap.arm&&cap.gripper!==false); },
+    snapshot:function(){ return {graspAttempts:stats.graspAttempts,
+      emptyGrasps:stats.emptyGrasps,farRejects:stats.farRejects,
+      releases:stats.releases}; },
+    invariantBreaches:function(snap){
+      var out=[];
+      if(snap.carrier){
+        if(!!snap.carrier.holding!==!!world.cube.held)
+          out.push("holding-world-mismatch");
+        if(snap.carrier.holding&&world.cube.falling)
+          out.push("holding-world-falling");
+      }
+      return out;
+    },
+    actions:{Gripper:{
+      validate:function(p){
+        return (p.action==="close"||p.action==="open")
+          ?{ok:true}:{ok:false,code:1011,reason:"夹爪动作非法"};
+      },
+      execute:function(ctx,p){
+        var snap=ctx.snapshot(), cap=snap.carrier&&snap.carrier.capabilities;
+        if(!snap.canOperate)
+          return ctx.reject(1004,"状态 "+snap.state+" 拒绝夹爪指令（锁存时夹爪冻结）");
+        if(!cap||!cap.arm||cap.gripper===false)
+          return ctx.reject(1003,"UNSUPPORTED "+(snap.carrier?snap.carrier.id:"?")+
+            " 无机械臂/夹爪，抓取指令拒绝——切到 R-02");
+        if(!snap.telemetryFresh)
+          return ctx.reject(1012,"无新鲜有效遥测（采样<=500ms），运动指令拒绝");
+        var speed=Math.abs(snap.carrier.actualSpeed);
+        if(p.action==="close"){
+          if(snap.carrier.holding)
+            return ctx.reject(1004,"已持有方块，重复夹紧拒绝（先搬运到放置区再释放）");
+          if(snap.carrier.gripperTarget>0.5)
+            return ctx.reject(1004,"夹爪已闭合（空夹），先松开 H 再重新对准抓取");
+          if(speed>0.3)
+            return ctx.reject(1004,"行驶中禁止抓取（实际速度 "+speed.toFixed(2)+
+              " m/s），停车停稳后再夹紧");
+          var d=cubeDistance(snap);
+          if(d>1.0){
+            stats.farRejects++; emit({type:"farReject",dist:d});
+            return ctx.reject(1007,"距离方块 "+d.toFixed(2)+
+              " m，超出抓取包络（≤0.60m 才可抓），远距离抓取拒绝，夹爪保持张开");
+          }
+          stats.graspAttempts++; emit({type:"graspAttempt",dist:d});
+          var r=ctx.requestActuator({channel:"gripper",target:1});
+          if(!r.ok) return r;
+          if(d<=0.6){
+            ctx.requestHolding(true);
+            world.cube.held=true; world.cube.falling=false;
+            emit({type:"grasped",dist:d});
+            ctx.emit("sys","✓ 抓取成功：夹爪距方块 "+d.toFixed(2)+
+              " m，持有=true。抬升到搬运位后驶向绿色放置区");
+            return ctx.ok(null);
+          }
+          ctx.requestHolding(false); stats.emptyGrasps++;
+          emit({type:"emptyGrasp",dist:d});
+          ctx.emit("warn","⚠ 抓空：夹爪距方块 "+d.toFixed(2)+
+            " m（>0.60m 包络），夹爪已闭合但持有=false。松开 H，重新对准再抓");
+          return {ok:true,code:1008,detail:null};
+        }
+        if(snap.carrier.gripperTarget<0.5&&!snap.carrier.holding)
+          return ctx.reject(1004,"夹爪已张开且未持有，无可释放");
+        if(snap.carrier.holding&&speed>0.5)
+          return ctx.reject(1004,"行驶中禁止释放（实际速度 "+speed.toFixed(2)+
+            " m/s），停车后再松开，避免方块甩出");
+        var r2=ctx.requestActuator({channel:"gripper",target:0});
+        if(!r2.ok) return r2;
+        if(snap.carrier.holding){
+          ctx.requestHolding(false);
+          var c=world.cube; c.held=false; c.falling=true; stats.releases++;
+          var res=emit({type:"release",x:c.x,z:c.z,now:ctx.now});
+          if(res&&typeof res.ok==="boolean") return res;
+          return ctx.ok(null);
+        }
+        emit({type:"openedEmpty"});
+        ctx.emit("","夹爪松开（未持有），可重新对准方块");
+        return ctx.ok(null);
+      }
+    }}};
+}
+function freshTransportState(){
+  return {complete:false,startedAt:0,finishedMs:0,graspAttempts:0,
+    emptyGrasps:0,farRejects:0,releases:0,forcedResets:0,
+    lastPlacement:null,lastEvent:"任务待开始"};
+}
+function createTransportTaskPlugin(opts){
+  var world=opts.world;
+  var plugin={name:"transport-task",state:freshTransportState(),
+    requires:function(cap){ return !!(cap&&cap.arm&&cap.gripper!==false); },
+    snapshot:function(){
+      var s={},k; for(k in plugin.state) s[k]=plugin.state[k];
+      return s;
+    },
+    record:function(e){
+      var t=plugin.state;
+      if(e.type==="farReject"){ t.farRejects++;
+        t.lastEvent="远距拒绝（距离 "+e.dist.toFixed(2)+" m），夹爪保持张开"; }
+      else if(e.type==="graspAttempt"){ t.graspAttempts++; }
+      else if(e.type==="grasped"){
+        t.lastEvent="抓取成功（距离 "+e.dist.toFixed(2)+" m），方块已持有"; }
+      else if(e.type==="emptyGrasp"){ t.emptyGrasps++;
+        t.lastEvent="抓空（距离 "+e.dist.toFixed(2)+" m），未持有"; }
+      else if(e.type==="openedEmpty"){
+        t.lastEvent="空夹爪已松开，可重新对准"; }
+      else if(e.type==="release"){
+        t.releases++;
+        var dz=world.dropZone, pd=Math.hypot(e.x-dz.x,e.z-dz.z);
+        t.lastPlacement={dist:pd,inside:pd<=dz.r};
+        if(pd<=dz.r){
+          t.complete=true;
+          t.finishedMs=t.startedAt?e.now-t.startedAt:0;
+          t.lastEvent="放置成功，任务完成";
+          return {ok:true,code:0,detail:"🏁 放置判定通过：方块落在放置区内（距中心 "+
+            pd.toFixed(2)+" m ≤ 半径 "+dz.r+" m），搬运任务完成！用时 "+
+            Math.round(t.finishedMs/1000)+"s，抓取尝试 "+t.graspAttempts+" 次"};
+        }
+        t.lastEvent="放置偏差 "+pd.toFixed(2)+" m，未进放置区";
+        return {ok:true,code:0,detail:"⚠ 放置未达标：方块距放置区中心 "+
+          pd.toFixed(2)+" m（半径 "+dz.r+" m），已脱离夹爪。重新对准抓起再搬运"};
+      }
+      return undefined;
+    },
+    onEvent:function(type,ctx){
+      if(type==="enabled"&&!plugin.state.startedAt)
+        plugin.state.startedAt=ctx.now;
+    },
+    actions:{
+      ResetTask:{
+        validate:function(p){
+          return (p.force===undefined||typeof p.force==="boolean")
+            ?{ok:true}:{ok:false,code:1011,reason:"force 必须为 boolean"};
+        },
+        execute:function(ctx,p){
+          var snap=ctx.snapshot();
+          if(p.force)
+            return ctx.reject(1004,"强制重置必须走 ForceResetTask confirm:true");
+          if(snap.state==="STOPPED"||snap.state==="FAULT")
+            return ctx.reject(1005,"锁存状态 "+snap.state+" 禁止任务重置绕过：先停稳复位");
+          if(snap.carrier&&snap.carrier.holding)
+            return ctx.reject(1004,"持有方块时禁止任务重置：先释放到放置区");
+          if(world.cube.held)
+            return ctx.reject(1004,"方块被持有，禁止任务重置");
+          if(snap.armPending)
+            return ctx.reject(1004,"机械臂/夹爪运动中，禁止任务重置");
+          if(snap.carrier&&Math.abs(snap.carrier.actualSpeed)>0.15)
+            return ctx.reject(1004,"载体未停稳，拒绝任务重置");
+          ctx.supersedeStopConfirmations("plugin-reset");
+          world.reset(); ctx.requestActuatorReset();
+          plugin.state=freshTransportState();
+          return ctx.ok("任务重置：方块回作业区、夹爪张开、持有清除，重新开始搬运");
+        }
+      },
+      ForceResetTask:{
+        validate:function(p){
+          return p.confirm===true?{ok:true}
+            :{ok:false,code:1011,reason:"ForceResetTask 需要 confirm:true"};
+        },
+        execute:function(ctx){
+          var snap=ctx.snapshot();
+          if(snap.state==="STOPPED"||snap.state==="FAULT")
+            return ctx.reject(1005,"锁存状态 "+snap.state+" 禁止强制任务重置：先停稳复位");
+          ctx.requestSafetyStop("force-reset");
+          world.reset(); ctx.requestActuatorReset({freeze:true});
+          var forced=plugin.state.forcedResets+1;
+          plugin.state=freshTransportState();
+          plugin.state.forcedResets=forced;
+          return ctx.ok("强制任务重置（显式 confirm）：方块回作业区、持有清除");
+        }
+      }
+    }};
+  return plugin;
+}
+function installTransportPlugins(core,world){
+  world=world||new CubeWorld();
+  var cubeWorld=createCubeWorldPlugin(world);
+  var transport=null;
+  var manipulation=createManipulationPlugin({world:world,
+    record:function(e){ return transport?transport.record(e):undefined; }});
+  transport=createTransportTaskPlugin({world:world});
+  var cap=core.adapter&&core.adapter.capabilities;
+  var armCapable=!cap||(cap.arm&&cap.gripper!==false);
+  var results={cubeWorld:core.registerPlugin(cubeWorld)};
+  if(armCapable){
+    results.manipulation=core.registerPlugin(manipulation);
+    results.transport=core.registerPlugin(transport);
+  }
+  return {world:world,cubeWorld:cubeWorld,manipulation:manipulation,
+    transport:transport,results:results,
+    task:function(){ return transport.state; },
+    cubeDistance:function(){
+      return manipulation.cubeDistance(core._pluginSnapshot()); }};
+}
+/* 任务阶段提示（业务 UI 文案，归插件层，不在核心） */
+function transportTaskInfo(core,plugins){
+  var a=core.adapter, w=plugins.world, t=plugins.transport.state;
+  var info={phase:"—",step:0,next:"—",cubeDist:Infinity,dropDist:Infinity,
+            carrierToCube:Infinity,complete:false};
+  if(!a||!w) return info;
+  var c=w.cube;
+  info.cubeDist=plugins.cubeDistance();
+  info.dropDist=Math.hypot(c.x-w.dropZone.x,c.z-w.dropZone.z);
+  info.carrierToCube=Math.hypot(a.x-c.x,a.z-c.z);
+  info.complete=t.complete;
+  if(t.complete){
+    info.phase="④ 任务完成 ✓"; info.step=4;
+    info.next="搬运完成：用时 "+Math.round(t.finishedMs/1000)+"s，抓取尝试 "+t.graspAttempts+
+      " 次（抓空 "+t.emptyGrasps+"，远距拒绝 "+t.farRejects+"）。点「任务重置」再来一次";
+  }else if(!a.capabilities.arm){
+    info.phase="需切换载体"; info.step=0;
+    info.next="当前 "+a.id+" 无机械臂，切换到 R-02 六轮+机械臂执行搬运任务";
+  }else if(a.holding){
+    if(Math.hypot(a.x-w.dropZone.x,a.z-w.dropZone.z)<=w.dropZone.r+2.2){
+      info.phase="④ 到达放置区 · 释放"; info.step=4;
+      info.next="停车，下降末端后按 H /「松开释放」，方块落入绿圈即判定通过";
+    }else{
+      info.phase="③ 搬运中 · 持有方块"; info.step=3;
+      info.next="保持搬运位（抬升），驾驶到绿色放置区（方块距区中心 "+info.dropDist.toFixed(1)+" m），避开货箱锥桶";
+    }
+  }else if(info.carrierToCube<=w.workZone.r){
+    info.phase="② 作业区内 · 对准抓取"; info.step=2;
+    info.next=a.gripperTarget>0.5
+      ? "夹爪空闭合中：按 H 松开，微调末端到夹爪距方块 ≤0.60m 再按 G"
+      : "停车停稳，微调末端（前伸/下降/横移）使夹爪距方块 ≤0.60m（当前 "+
+        (isFinite(info.cubeDist)?info.cubeDist.toFixed(2):"—")+" m），按 G /「夹紧抓取」";
+  }else{
+    info.phase="① 进入作业区"; info.step=1;
+    info.next="启动后驾驶 R-02 前往橙色方块作业区（载体距方块 "+info.carrierToCube.toFixed(1)+" m），在方块前约 2m 停车";
+  }
+  return info;
+}
 
 /* ---------------- ④ 载体适配器 ----------------
    IMachineAdapter 契约（JS 版，迁移时照抄接口）：
@@ -1686,7 +2004,7 @@ BaseAdapter.prototype.setFault=function(code){ this.fault=code; };
 BaseAdapter.prototype.clearFault=function(){ this.fault=null; };
 /* 安全初始化：交接/上电时调用。指令、目标、实际速度归零，姿态收起；
    位置/电量/自带故障如实保留（故障由中枢 呈现 为 FAULT，不假装清除）。 */
-BaseAdapter.prototype.resetManipulation=function(){ this.holding=false; };
+BaseAdapter.prototype.resetActuators=function(){ this.holding=false; };
 BaseAdapter.prototype.safeInitialize=function(){
   /* halted 停放（R7 交接静置）在此解除；急停锁存时 attach/switch
      在 safeInitialize 之后重新置 halted。 */
@@ -1779,13 +2097,19 @@ function SixWheelArmAdapter(){
   this.gripper=0; this.gripperTarget=0;   // 0 张开 → 1 闭合（实际值）
 }
 SixWheelArmAdapter.prototype=Object.create(BaseAdapter.prototype);
-SixWheelArmAdapter.prototype.resetManipulation=function(){
+SixWheelArmAdapter.prototype.poseTarget=function(pose){
+  return {stow:{reach:1.2,height:2.3,lateral:0},
+          cruise:{reach:1.5,height:1.9,lateral:0},
+          reach:{reach:2.3,height:1.2,lateral:0},
+          grab:{reach:2.0,height:0.45,lateral:0}}[pose]||null;
+};
+SixWheelArmAdapter.prototype.resetActuators=function(){
   this.holding=false; this.gripper=0; this.gripperTarget=0;
   this.armTarget={reach:1.2,height:2.3,lateral:0};
 };
 SixWheelArmAdapter.prototype.safeInitialize=function(){
   BaseAdapter.prototype.safeInitialize.call(this);
-  this.resetManipulation();
+  this.resetActuators();
   this.armActual={reach:1.2,height:2.3,lateral:0};
 };
 SixWheelArmAdapter.prototype.stepActuator=function(dt){
@@ -1833,7 +2157,7 @@ SurveyAdapter.prototype.telemetry=function(){
 var obstacles=[];   // {x,z,r} 碰撞体，适配器 step 使用
 var scene, camera, renderer, rig, clock;
 var carrierViews={};  // id -> {group, wheels[], armJoints{}, mast, beacon}
-var cubeMesh=null, dropRing=null, world=null;
+var cubeMesh=null, dropRing=null, world=null, plugins=null;
 var activeAdapter, core, viewMode="chase";
 var camPos=new THREE.Vector3(0,6,22), camTarget=new THREE.Vector3();
 
@@ -2285,7 +2609,7 @@ function refreshUI(){
   $("stReject").textContent=core.lastRejection
     ? core.lastRejection.type+"："+core.lastRejection.reason : "无";
   /* V0.2 任务反馈：阶段 / 下一步 / 目标与实际 / 夹爪 / 持有 */
-  var ti=core.taskInfo();
+  var ti=transportTaskInfo(core,plugins);
   var stT=$("stTask"); stT.textContent=ti.phase;
   stT.className=ti.complete?"okv":"";
   var holdTxt=cap.arm
@@ -2429,11 +2753,10 @@ function frame(){
   adapters["R-02"].step(dt,obs);
   adapters["R-03"].step(dt,obs);
   core.feedTelemetry();
-  core.updateWorld(dt);
   if(cubeMesh && world){
     cubeMesh.position.set(world.cube.x,world.cube.y,world.cube.z);
     if(world.cube.held) cubeMesh.rotation.y=activeAdapter.heading;
-    var pulse=core.task.complete?1:0.75+0.25*Math.sin(t*3);
+    var pulse=plugins.transport.state.complete?1:0.75+0.25*Math.sin(t*3);
     if(dropRing) dropRing.material.opacity=pulse;
   }
   /* 碰撞边沿反馈：只在接触发生瞬间提示，不刷屏 */
@@ -2599,14 +2922,15 @@ function runSelfTests(render){
   })();
   /* ===== V0.2 机械搬运任务自测（隔离实例，与实车同一中枢/适配器/世界） ===== */
   function freshTask(){
-    var b=new SixWheelArmAdapter(), w=new ManipulationWorld();
+    var b=new SixWheelArmAdapter();
     var c=new ControlCore(function(){});
-    c.attachWorld(w); c.attach(b); c.feedTelemetry();
+    c.attach(b); var pl=installTransportPlugins(c);
+    c.feedTelemetry();
     c.dispatch(Intent.simple("Enable"));
-    return {c:c,b:b,w:w};
+    return {c:c,b:b,w:pl.world,pl:pl};
   }
   function stepAll(f,n,obs){
-    for(var i=0;i<n;i++){ f.b.step(0.016,obs||[]); f.c.feedTelemetry(); f.c.updateWorld(0.016); }
+    for(var i=0;i<n;i++){ f.b.step(0.016,obs||[]); f.c.feedTelemetry(); f.c.updatePlugins(16); }
   }
   function aimAtCube(f){
     f.b.x=0; f.b.z=5; f.b.heading=Math.PI; f.b.speed=0;
@@ -2617,10 +2941,10 @@ function runSelfTests(render){
   (function(){
     var f=freshTask();   // 起点距方块 10m
     f.c.dispatch(Intent.armPose("grab")); stepAll(f,220);
-    var d=f.c.cubeDistance();
+    var d=f.pl.cubeDistance();
     var ok=f.c.dispatch(Intent.gripper("close"));
     check("V0.2 远距离抓取拒绝",
-      !ok && f.b.gripperTarget===0 && !f.b.holding && f.c.task.farRejects===1,
+      !ok && f.b.gripperTarget===0 && !f.b.holding && f.pl.transport.state.farRejects===1,
       "夹爪距方块 "+d.toFixed(2)+" m 时按抓取 → 拒绝，夹爪保持张开，持有=false\n原因："+f.c.lastRejection.reason);
   })();
   /* 7 抓空不显示持有 + 恢复 */
@@ -2628,19 +2952,19 @@ function runSelfTests(render){
     var f=freshTask();
     f.b.x=0; f.b.z=5.65; f.b.heading=Math.PI;
     f.c.dispatch(Intent.armTarget({reach:2.0,height:0.45,lateral:0})); stepAll(f,220);
-    var d=f.c.cubeDistance();
+    var d=f.pl.cubeDistance();
     var closed=f.c.dispatch(Intent.gripper("close")); stepAll(f,60);
     var emptyOk=closed && f.b.gripper>0.9 && !f.b.holding && !f.w.cube.held;
     var recovered=f.c.dispatch(Intent.gripper("open")) && f.b.gripperTarget===0;
     check("V0.2 抓空明确反馈且不显示持有",
-      emptyOk&&recovered&&f.c.task.emptyGrasps===1,
+      emptyOk&&recovered&&f.pl.transport.state.emptyGrasps===1,
       "夹爪距方块 "+d.toFixed(2)+" m（0.60~1.00）闭合 → 抓空，夹爪 "+Math.round(f.b.gripper*100)+
       "% 但持有=false；松开后可重新对准（恢复路径通）");
   })();
   /* 8 正常抓取 + 搬运随夹爪 + 超范围拒绝 */
   (function(){
     var f=freshTask(); aimAtCube(f);
-    var d0=f.c.cubeDistance();
+    var d0=f.pl.cubeDistance();
     var grabbed=f.c.dispatch(Intent.gripper("close")); stepAll(f,60);
     var holdOk=grabbed&&f.b.holding&&f.w.cube.held;
     var before=f.b.armTarget.reach;
@@ -2648,8 +2972,8 @@ function runSelfTests(render){
     var oorOk=!oor&&f.b.armTarget.reach===before;
     f.c.dispatch(Intent.armTarget({reach:1.5,height:1.9,lateral:0})); stepAll(f,160);
     var cubeZ0=f.w.cube.z;
-    for(var i=0;i<110;i++){ f.c.feedTelemetry(); f.c.dispatch(Intent.move(1,0)); f.b.step(0.016,[]); f.c.updateWorld(0.016); }
-    var g=f.c.gripperWorld();
+    for(var i=0;i<110;i++){ f.c.feedTelemetry(); f.c.dispatch(Intent.move(1,0)); f.b.step(0.016,[]); f.c.updatePlugins(16); }
+    var g=f.c.endEffectorWorld();
     var followOk=f.b.holding&&Math.abs(f.w.cube.x-g.x)<0.01&&Math.abs(f.w.cube.z-g.z)<0.01&&f.w.cube.z<cubeZ0-2;
     check("V0.2 正常抓取、搬运随夹爪、超范围拒绝",
       holdOk&&oorOk&&followOk,
@@ -2661,28 +2985,28 @@ function runSelfTests(render){
     var f=freshTask(); aimAtCube(f);
     f.c.dispatch(Intent.gripper("close")); stepAll(f,60);
     var relOut=f.c.dispatch(Intent.gripper("open")); stepAll(f,80);
-    var outOk=relOut&&!f.b.holding&&!f.w.cube.held&&!f.c.task.complete&&
-      f.c.task.lastPlacement&&!f.c.task.lastPlacement.inside&&Math.abs(f.w.cube.y-0.3)<0.01;
-    var outDist=f.c.task.lastPlacement?f.c.task.lastPlacement.dist:NaN;
+    var outOk=relOut&&!f.b.holding&&!f.w.cube.held&&!f.pl.transport.state.complete&&
+      f.pl.transport.state.lastPlacement&&!f.pl.transport.state.lastPlacement.inside&&Math.abs(f.w.cube.y-0.3)<0.01;
+    var outDist=f.pl.transport.state.lastPlacement?f.pl.transport.state.lastPlacement.dist:NaN;
     /* 重新抓起，搬到放置区释放 */
     f.c.dispatch(Intent.armTarget({reach:2.0,height:0.45,lateral:0})); stepAll(f,120);
     var regrab=f.c.dispatch(Intent.gripper("close")); stepAll(f,60);
     f.c.dispatch(Intent.armTarget({reach:1.5,height:1.9,lateral:0})); stepAll(f,160);
-    for(var i=0;i<420 && f.b.z>-3.4;i++){ f.c.feedTelemetry(); f.c.dispatch(Intent.move(1,0)); f.b.step(0.016,[]); f.c.updateWorld(0.016); }
+    for(var i=0;i<420 && f.b.z>-3.4;i++){ f.c.feedTelemetry(); f.c.dispatch(Intent.move(1,0)); f.b.step(0.016,[]); f.c.updatePlugins(16); }
     f.c.dispatch(Intent.simple("Stop")); stepAll(f,220);
     f.c.dispatch(Intent.armTarget({reach:1.5,height:0.5,lateral:0})); stepAll(f,160);
     var relIn=f.c.dispatch(Intent.gripper("open")); stepAll(f,80);
     check("V0.2 释放脱离与放置判定（完整搬运流程）",
-      outOk&&regrab&&relIn&&f.c.task.complete&&f.c.task.lastPlacement.inside,
+      outOk&&regrab&&relIn&&f.pl.transport.state.complete&&f.pl.transport.state.lastPlacement.inside,
       "作业区释放：方块脱离并落地，距放置区中心 "+outDist.toFixed(2)+" m → 判定不通过，可重抓；\n"+
-      "重抓后驾驶搬运至放置区释放：距中心 "+f.c.task.lastPlacement.dist.toFixed(2)+" m → 判定通过，任务完成（隔离实例全流程模拟，人工实操验收见任务面板计时）");
+      "重抓后驾驶搬运至放置区释放：距中心 "+f.pl.transport.state.lastPlacement.dist.toFixed(2)+" m → 判定通过，任务完成（隔离实例全流程模拟，人工实操验收见任务面板计时）");
   })();
   /* 10 急停全停 + 碰撞反馈 */
   (function(){
     var f=freshTask(); aimAtCube(f);
     f.c.dispatch(Intent.gripper("close")); stepAll(f,60);
     f.c.dispatch(Intent.armTarget({reach:1.5,height:1.9,lateral:0.6}));
-    for(var i=0;i<40;i++){ f.c.feedTelemetry(); f.c.dispatch(Intent.move(1,0)); f.b.step(0.016,[]); f.c.updateWorld(0.016); }
+    for(var i=0;i<40;i++){ f.c.feedTelemetry(); f.c.dispatch(Intent.move(1,0)); f.b.step(0.016,[]); f.c.updatePlugins(16); }
     f.c.dispatch(Intent.simple("EStop"));
     var arm0=JSON.stringify(f.b.armActual), grip0=f.b.gripper;
     stepAll(f,90);
@@ -2693,7 +3017,7 @@ function runSelfTests(render){
     settle(f.c,f.b);
     f.c.dispatch(Intent.reset(f.c)); enableLocal(f.c);
     var obs=[{x:f.b.x,z:f.b.z-3,r:0.6}];
-    for(var j=0;j<300;j++){ f.c.feedTelemetry(); f.c.dispatch(Intent.move(1,0)); f.b.step(0.016,obs); f.c.updateWorld(0.016); }
+    for(var j=0;j<300;j++){ f.c.feedTelemetry(); f.c.dispatch(Intent.move(1,0)); f.b.step(0.016,obs); f.c.updatePlugins(16); }
     var tm=f.b.telemetry();
     check("V0.2 急停全停与碰撞反馈",
       estopOk&&tm.contact&&tm.actualSpeed===0&&tm.targetSpeed>4&&f.b.holding,
@@ -2721,15 +3045,15 @@ adapters["R-01"]=new WheeledAdapter();
 adapters["R-02"]=new SixWheelArmAdapter();
 adapters["R-03"]=new SurveyAdapter();
 core=new ControlCore(onCoreEvent);
-world=new ManipulationWorld();
-core.attachWorld(world);
 activeAdapter=adapters["R-02"];   // V0.2 任务载体：六轮+机械臂
-core.attach(activeAdapter); core.feedTelemetry();
+core.attach(activeAdapter);
+plugins=installTransportPlugins(core); world=plugins.world;
+core.feedTelemetry();
 $("carrierA").classList.remove("on"); $("carrierB").classList.add("on");
 wireUI(); refreshUI(); runSelfTests(false);
 window.__cockpit={core:core,adapters:adapters,Intent:Intent,ControlCore:ControlCore,
   WheeledAdapter:WheeledAdapter,SixWheelArmAdapter:SixWheelArmAdapter,SurveyAdapter:SurveyAdapter,
-  ManipulationWorld:ManipulationWorld,world:world,
+  CubeWorld:CubeWorld,world:world,plugins:plugins,
   switchCarrier:switchCarrier,handleInputLoss:handleInputLoss,runSelfTests:runSelfTests,
   getActive:function(){return activeAdapter;}};
 logLine("sys","控制中枢 V0.2 就绪 · "+activeAdapter.id+" 机械搬运任务");
