@@ -37,6 +37,16 @@
 //   cannot be DoSed. Operator obtains binding via resetParams() /
 //   makeResetCommand() at issue time (telemetry exposes it on the
 //   operator channel).
+// - Stop confirmation lifecycle (R6): each record binds carrierId +
+//   sessionId and an immutable frozen arm/gripper target snapshot taken
+//   at the stop request (after freeze for _stopAll). Feedback confirms
+//   only against that snapshot, never the mutable current target.
+//   Resuming motion (Move/SetArmTarget/SetArmPose/Gripper), task reset,
+//   or a session switch (Reset/Reconnect/carrier switch) supersedes any
+//   unconfirmed record; a later nonce sample cannot confirm it. Every
+//   valid explicit Stop creates its own record, stationary ones marked
+//   alreadyStopped / ALREADY_STOPPED. Legacy telemetry `grip` is
+//   ignored; canonical `gripper` is strictly validated if present.
 const {ERR,command,fault,event,validateCommand,validateTelemetry}=require('./protocol');
 const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 const TELEMETRY_FRESH_MS=500, MOVE_TIMEOUT_MS=300, STOPPED_EPS=0.05;
@@ -71,8 +81,14 @@ class ControlCore{
     :Math.random().toString(36).slice(2)+Date.now().toString(36));}
  resetParams(){return{confirm:true,latchGen:this.latchGeneration,resetNonce:this.resetNonce};}
  makeResetCommand(id,ttlMs=5000){return command('Reset',this.resetParams(),this.now(),ttlMs,id);}
- _newSession(a){this.sessionId='sess-'+(++this.sessionCounter);
-  if(a){a.sessionId=this.sessionId;a.nowFn=this.now;}
+ _newSession(a,reason='session-ended'){
+  // R6: session switch terminates unconfirmed stop confirmations bound
+  // to the old carrier/session; clear the ack nonce so new-session
+  // samples cannot echo it.
+  this._supersedeStopConfirmations(
+   reason.startsWith('session-ended')?reason:'session-ended:'+reason);
+  this.sessionId='sess-'+(++this.sessionCounter);
+  if(a){a.sessionId=this.sessionId;a.nowFn=this.now;a.stopAckNonce=null;}
   this.lastSeq=-1;this.lastTelemetryAt=null;this.lastTelemetryReceivedAt=null;this.lastTelemetry=null;
   this.lastTelemetrySampleAgeMs=null;}
  // M01: attach is first-init only. Once initialized it is a carrier switch and
@@ -120,17 +136,32 @@ class ControlCore{
  // sample echoing this request's unpredictable stop nonce (causal
  // barrier) reporting chassis speed <=eps and arm/gripper actual within
  // eps of target; seq/at alone never confirm. Recorded separately.
- _beginStop(reason){const a=this.adapter;const now=this.now();
-  const speed=a?Math.abs(this._adapterSpeed()):0;
-  const chassisStopped=speed<=STOPPED_EPS, actPending=this.armPending();
+ _supersedeStopConfirmations(reason){const now=this.now();let n=0;
   for(const r of this.stopHistory)
-   if(r.actualStoppedAt===null&&r.supersededAt===null){r.supersededAt=now;r.supersededBy=reason;}
+   if(r.feedbackConfirmedAt===null&&r.supersededAt===null){
+    r.supersededAt=now;r.supersededBy=reason;n++;}
+  return n;}
+ _noteMotionResumed(action){
+  this._supersedeStopConfirmations('motion-resumed:'+action);}
+ _beginStop(reason,pre={}){const a=this.adapter;const now=this.now();
+  const speed=pre.initialSpeed??(a?Math.abs(this._adapterSpeed()):0);
+  const initialArmPending=pre.initialArmPending??this.armOnlyPending();
+  const initialGripperPending=pre.initialGripperPending??this.gripperPending();
+  const wasMoving=pre.wasMoving??(!!(this.cmd.throttle||this.cmd.steer)||
+   speed>STOPPED_EPS||initialArmPending||initialGripperPending);
+  const chassisStopped=speed<=STOPPED_EPS;
+  const actPending=initialArmPending||initialGripperPending;
+  // A new stop supersedes any still-unconfirmed earlier confirmation
+  // (even if its actual stop already completed diagnostically).
+  this._supersedeStopConfirmations(reason);
   const nonce='stop-'+(++this._stopCounter)+'-'+
    (globalThis.crypto&&crypto.randomUUID?crypto.randomUUID()
     :Math.random().toString(36).slice(2)+Date.now().toString(36));
   const rec={reason,requestedAt:now,targetZeroAt:null,stopNonce:nonce,
-   initialSpeed:speed,initialArmPending:this.armOnlyPending(),
-   initialGripperPending:this.gripperPending(),
+   carrierId:a?a.id:null,sessionId:this.sessionId,
+   hasArm:!!(a&&a.capabilities&&a.capabilities.arm),
+   alreadyStopped:!wasMoving,
+   initialSpeed:speed,initialArmPending,initialGripperPending,
    chassisActualStoppedAt:chassisStopped?now:null,
    chassisActualStopMs:chassisStopped?0:null,
    chassisStopBasis:chassisStopped?'already-stopped':'pending',
@@ -141,27 +172,61 @@ class ControlCore{
    telemetrySeqAtRequest:this.lastSeq,
    feedbackConfirmedAt:null,feedbackStopMs:null,feedbackConfirmedSeq:null,
    supersededAt:null,supersededBy:null};
+  // R6 immutable frozen-target snapshot: _stopAll freezes actuators
+  // BEFORE _beginStop, so this is the frozen target; chassis-only
+  // _zero snapshots the unchanged goal. Later target changes (motion
+  // resumed) can never rewrite what this stop must confirm against.
+  Object.defineProperties(rec,{
+   frozenArmTarget:{value:(rec.hasArm&&a&&a.armTarget)
+     ?Object.freeze({...a.armTarget}):null,enumerable:true},
+   frozenGripperTarget:{value:(rec.hasArm&&a&&typeof a.gripperTarget==='number')
+     ?a.gripperTarget:null,enumerable:true}});
   this.stopHistory.push(rec);
   while(this.stopHistory.length>STOP_HISTORY_MAX)this.stopHistory.shift();
   this.stopRecord=rec;
   if(a)a.stopAckNonce=nonce; // adapter echoes only in samples made after this
-  this._checkActualStop(now);}
- _zero(reason){const wasMoving=!!(this.cmd.throttle||this.cmd.steer)
-   ||(this.adapter&&Math.abs(this.adapter.telemetry().actualSpeed)>STOPPED_EPS)
-   ||this.armPending();
-  if(reason&&wasMoving)this._beginStop(reason);
+  this._checkActualStop(now);return rec;}
+ _stopPre(){const speed=this.adapter?Math.abs(this._adapterSpeed()):0;
+  const initialArmPending=this.armOnlyPending();
+  const initialGripperPending=this.gripperPending();
+  return{initialSpeed:speed,initialArmPending,initialGripperPending,
+   wasMoving:!!(this.cmd.throttle||this.cmd.steer)||speed>STOPPED_EPS||
+    initialArmPending||initialGripperPending};}
+ _zero(reason){const pre=this._stopPre();let rec=null;
+  if(reason&&pre.wasMoving)rec=this._beginStop(reason,pre);
   this.cmd={throttle:0,steer:0};if(this.adapter)this.adapter.apply(this.cmd);
-  if(reason&&wasMoving&&this.stopRecord&&this.stopRecord.reason===reason&&
-     this.stopRecord.supersededAt===null)
-   this.stopRecord.targetZeroAt=this.now();}
- _stopAll(reason){this._zero(reason);this.freezeActuators();this._checkActualStop(this.now());}
+  if(rec&&rec.supersededAt===null)rec.targetZeroAt=this.now();}
+ _stopAll(reason,opts={}){const pre=this._stopPre();
+  this.freezeActuators(); // freeze first: snapshot = frozen target (R6)
+  let rec=null;
+  if(reason&&(pre.wasMoving||opts.forceRecord))rec=this._beginStop(reason,pre);
+  this.cmd={throttle:0,steer:0};if(this.adapter)this.adapter.apply(this.cmd);
+  if(rec&&rec.supersededAt===null)rec.targetZeroAt=this.now();
+  this._checkActualStop(this.now());return rec;}
+ _actuatorsAtSnapshot(r){const a=this.adapter;
+  if(!r.hasArm)return true;
+  if(!a||a.id!==r.carrierId||!r.frozenArmTarget||!a.armActual)return false;
+  const armOk=['reach','height','lateral'].every(k=>
+   typeof a.armActual[k]==='number'&&
+   Math.abs(a.armActual[k]-r.frozenArmTarget[k])<=0.02);
+  const gripOk=typeof r.frozenGripperTarget==='number'&&
+   typeof a.gripper==='number'&&
+   Math.abs(a.gripper-r.frozenGripperTarget)<=0.02;
+  return armOk&&gripOk;}
  _checkActualStop(now,sample=null){const a=this.adapter;
   for(const r of this.stopHistory){
-   if(r.supersededAt!==null&&r.actualStoppedAt!==null)continue;
-   if(r.chassisActualStoppedAt===null&&a&&Math.abs(this._adapterSpeed())<=STOPPED_EPS){
+   // Terminal lifecycle: motion resumed / session ended / task reset
+   // after this stop -- no later actual/feedback update may revive it.
+   if(r.supersededBy&&(/^(motion-resumed:|session-ended|task-reset)/
+       .test(r.supersededBy)))continue;
+   if(r.actualStoppedAt!==null&&r.feedbackConfirmedAt!==null)continue;
+   const sameBinding=!!a&&r.carrierId===a.id&&r.sessionId===this.sessionId;
+   if(sameBinding&&r.chassisActualStoppedAt===null&&
+      Math.abs(this._adapterSpeed())<=STOPPED_EPS){
     r.chassisActualStoppedAt=now;r.chassisActualStopMs=now-r.requestedAt;
     r.chassisStopBasis='simulated-actual-speed';}
-   if(r.actuatorsActualStoppedAt===null&&!this.armPending()){
+   if(sameBinding&&r.actuatorsActualStoppedAt===null&&
+      this._actuatorsAtSnapshot(r)){
     r.actuatorsActualStoppedAt=now;r.actuatorsActualStopMs=now-r.requestedAt;
     // No post-request telemetry yet: this is the simulator freeze, not
     // measured feedback. Label it honestly.
@@ -170,25 +235,23 @@ class ControlCore{
    if(r.actualStoppedAt===null&&r.chassisActualStoppedAt!==null&&r.actuatorsActualStoppedAt!==null){
     r.actualStoppedAt=Math.max(r.chassisActualStoppedAt,r.actuatorsActualStoppedAt);
     r.actualStopMs=r.actualStoppedAt-r.requestedAt;}
-   // Feedback confirmation (R4 causal barrier): only a sample echoing
-   // this request's stop nonce, reporting stopped chassis + actuators at
-   // target. A pre-request sample forged with future `at`/high seq cannot
-   // contain the nonce and never confirms.
+   // Feedback confirmation: causal nonce + same carrier/session +
+   // lifecycle still open + actuals at the FROZEN SNAPSHOT (R6), never
+   // the mutable current target. Legacy `grip` is ignored; only the
+   // canonical `gripper` field can confirm.
    if(sample&&r.feedbackConfirmedAt===null&&r.supersededAt===null&&
+      sameBinding&&sample.carrierId===r.carrierId&&
+      sample.sessionId===r.sessionId&&
       sample.stopAck===r.stopNonce&&
       Math.abs(sample.actualSpeed)<=STOPPED_EPS){
-    // R5: an arm carrier's actuators are ALWAYS verified against the
-    // frozen target, even if initially at rest (initial*Pending is
-    // diagnostic only): a nonce sample reporting deviating/missing
-    // arm or gripper feedback never confirms. No arm -> nothing to verify.
-    const hasArm=!!(a&&a.capabilities&&a.capabilities.arm);
-    const armOk=!hasArm||
-     (sample.armActual&&a.armTarget&&['reach','height','lateral']
+    const armOk=!r.hasArm||
+     (r.frozenArmTarget&&sample.armActual&&['reach','height','lateral']
        .every(k=>typeof sample.armActual[k]==='number'&&
-         Math.abs(sample.armActual[k]-a.armTarget[k])<=0.02));
-    const gripVal=sample.gripper??sample.grip;
-    const gripOk=!hasArm||
-     (typeof gripVal==='number'&&Math.abs(gripVal-(a.gripperTarget??0))<=0.02);
+         Math.abs(sample.armActual[k]-r.frozenArmTarget[k])<=0.02));
+    const gripOk=!r.hasArm||
+     (typeof r.frozenGripperTarget==='number'&&
+      typeof sample.gripper==='number'&&
+      Math.abs(sample.gripper-r.frozenGripperTarget)<=0.02);
     if(armOk&&gripOk){r.feedbackConfirmedAt=now;r.feedbackStopMs=now-r.requestedAt;
      r.feedbackConfirmedSeq=sample.seq;
      if(r.actuatorStopBasis==='simulated-instant-freeze')
@@ -275,7 +338,11 @@ class ControlCore{
     if(s==='OFFLINE')return this.reject(cmd,ERR.ILLEGAL_STATE,'already OFFLINE');
     this._stopAll('disable');this.state='OFFLINE';return this.ok(cmd,'OFFLINE');
    case 'Stop':
-    if(s==='ACTIVE'||s==='READY'){this._stopAll('stop');this.state='READY';return this.ok(cmd,'stop requested, actual stop measured separately');}
+    if(s==='ACTIVE'||s==='READY'){const already=!this._stopPre().wasMoving;
+     this._stopAll('stop',{forceRecord:true});this.state='READY';
+     return this.ok(cmd,already
+      ?'ALREADY_STOPPED: independent stop record, feedback confirmation pending'
+      :'stop requested, actual stop measured separately');}
     return this.reject(cmd,ERR.ILLEGAL_STATE,'cannot Stop in '+s);
    case 'EStop':
     if(s==='STOPPED')return this.reject(cmd,ERR.LATCHED,'already latched');
@@ -289,13 +356,14 @@ class ControlCore{
       'stale/unconfirmed Reset (not bound to current latch generation '+this.latchGeneration+'), latch kept');
     if(a&&Math.abs(a.telemetry().actualSpeed)>0.15)return this.reject(cmd,ERR.ILLEGAL_STATE,'not stopped');
     if(a){a.clearFault();a.halted=false;}this.fault=null;this.estop=false;this.resetNonce=null;
-    this._stopAll('reset');this.state='OFFLINE';this._newSession(a);
+    this._stopAll('reset');this.state='OFFLINE';this._newSession(a,'session-ended:reset');
     return this.ok(cmd,'OFFLINE, re-Enable + fresh telemetry required');
    case 'Move':{
     if(!this.canOperate())return this.reject(cmd,ERR.ILLEGAL_STATE,'Move rejected in '+s);
     if((p.throttle||p.steer)){const r=this._requireTelemetry(cmd);if(r)return r;}
     this.cmd={throttle:clamp(p.throttle,-0.55,1),steer:clamp(p.steer,-1,1)};
     this.lastMoveAt=this.now();a.apply(this.cmd);
+    if(this.cmd.throttle||this.cmd.steer)this._noteMotionResumed('Move');
     this.state=(Math.abs(this.cmd.throttle)>0.02||Math.abs(this.cmd.steer)>0.02)?'ACTIVE':'READY';
     return this.ok(cmd,'move');}
    case 'SetArmPose':{
@@ -305,7 +373,7 @@ class ControlCore{
     {const r=this._requireTelemetry(cmd);if(r)return r;}
     if(cap.arm){const preset={stow:{reach:1.2,height:2.3,lateral:0},cruise:{reach:1.5,height:1.9,lateral:0},reach:{reach:2.3,height:1.2,lateral:0},grab:{reach:2.0,height:0.45,lateral:0}}[p.pose];
       return this._dispatch('SetArmTarget',{target:preset},cmd);}
-    if(a.setArmPose)a.setArmPose(p.pose);return this.ok(cmd,'pose');}
+    if(a.setArmPose)a.setArmPose(p.pose);this._noteMotionResumed('SetArmPose');return this.ok(cmd,'pose');}
    case 'SetArmTarget':{
     if(!this.canOperate())return this.reject(cmd,ERR.ILLEGAL_STATE,'arm rejected in '+s);
     if(!a.capabilities.arm)return this.reject(cmd,ERR.UNSUPPORTED,a.id+' no arm');
@@ -318,8 +386,10 @@ class ControlCore{
     a.armTarget={...t};
     // Goal deadline: travel time at rated speed + margin; expiry freezes arm (M02).
     this.armDeadline=this.now()+dist/rate*1000+1500;
+    this._noteMotionResumed('SetArmTarget');
     return this.ok(cmd,'arm target');}
-   case 'Gripper':return this._gripper(p.action,cmd);
+   case 'Gripper':{const gr=this._gripper(p.action,cmd);
+    if(gr.ok)this._noteMotionResumed('Gripper');return gr;}
    case 'ResetTask':{
     if(p.force)return this.reject(cmd,ERR.ILLEGAL_STATE,'force reset must use ForceResetTask confirm:true');
     if(s==='STOPPED'||s==='FAULT')return this.reject(cmd,ERR.LATCHED,'latched');
@@ -327,11 +397,13 @@ class ControlCore{
     if(this.world&&this.world.cube.held)return this.reject(cmd,ERR.ILLEGAL_STATE,'cube held, ResetTask refused');
     if(this.armPending())return this.reject(cmd,ERR.ILLEGAL_STATE,'arm/gripper moving, ResetTask refused');
     if(a&&Math.abs(a.telemetry().actualSpeed)>0.15)return this.reject(cmd,ERR.ILLEGAL_STATE,'not stopped');
+    this._supersedeStopConfirmations('task-reset');
     if(this.world)this.world.reset();if(a)a.resetManipulation();this.resetTask();return this.ok(cmd,'task reset');}
    case 'ForceResetTask':{
     // Independent explicit path (confirm:true validated in protocol).
     if(s==='STOPPED'||s==='FAULT')return this.reject(cmd,ERR.LATCHED,'latched, force reset refused');
     this._stopAll('force-reset');
+    this._supersedeStopConfirmations('task-reset');
     if(this.world)this.world.reset();if(a)a.resetManipulation();this.freezeActuators();
     const forced=this.task.forcedResets+1;this.resetTask();this.task.forcedResets=forced;
     return this.ok(cmd,'force task reset (explicit)');}
@@ -387,9 +459,9 @@ class ControlCore{
   if(old&&Math.abs(old.telemetry().actualSpeed)>0.15){this._stopAll('switch-refused');
     if(this.state==='ACTIVE')this.state='READY';
     return this.reject(cmd,ERR.ILLEGAL_STATE,'old carrier not stopped, stop issued');}
-  if(old){old.apply({throttle:0,steer:0});old.cmd={throttle:0,steer:0};}
+  if(old){old.apply({throttle:0,steer:0});old.cmd={throttle:0,steer:0};old.stopAckNonce=null;}
   this._initialized=true;this.adapter=next;this.cmd={throttle:0,steer:0};this.lastMoveAt=0;
-  next.safeInitialize();this._newSession(next);
+  next.safeInitialize();this._newSession(next,'session-ended:switch');
   if(next.fault){this.fault=fault(next.fault,'carrier fault');this.state='FAULT';this._mintLatch();}
   else if(this.estop){this.state='STOPPED';next.halted=true;}
   else this.state='OFFLINE';
@@ -404,7 +476,7 @@ class ControlCore{
  // telemetry session and never auto-resumes; estop latch survives.
  onDisconnect(){this.connected=false;this._stopAll('disconnect');
   if(this.state==='ACTIVE')this.state='READY';}
- onReconnect(){this.connected=true;this._stopAll('reconnect');this._newSession(this.adapter);
+ onReconnect(){this.connected=true;this._stopAll('reconnect');this._newSession(this.adapter,'session-ended:reconnect');
   if(this.estop)this.state='STOPPED';
   else if(this.fault)this.state='FAULT';
   else if(this.state==='ACTIVE')this.state='READY';}
@@ -419,9 +491,11 @@ class ControlCore{
   // no extra permit time. Sample age kept for invariant monitoring.
   const receivedAt=this.now();
   this.lastSeq=t.seq;this.lastTelemetryAt=v.permitAt;
-  this.lastTelemetryReceivedAt=receivedAt;this.lastTelemetry=t;
+  this.lastTelemetryReceivedAt=receivedAt;
+  // R6: legacy `grip` ignored and stripped, never stored as gripper.
+  const stored={...t};delete stored.grip;this.lastTelemetry=stored;
   this.lastTelemetrySampleAgeMs=v.sampleAgeMs;
-  this._checkActualStop(receivedAt,t);return true;}
+  this._checkActualStop(receivedAt,stored);return true;}
  // Independent invariant monitor (M10/R3): counts safety invariant breach
  // EPISODES (a persisting breach counts once until it clears), separate
  // from test assertion failures. Categories: live cmd while latched /

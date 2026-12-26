@@ -76,6 +76,9 @@ function validateCommand(cmd,now){
  return{ok:true};
 }
 // ctx: {carrierId, sessionId, now}. Source/session binding is M04.
+// Unknown fields are ignored, including legacy `grip` (R6): the
+// canonical gripper field is `gripper`, strictly validated if present;
+// `grip` is never normalized into it on either Node or page.
 function validateTelemetry(t,ctx={}){
  if(!isObj(t))return bad('telemetry not an object');
  if(t.kind!=='Telemetry')return bad('kind must be Telemetry');

@@ -28,4 +28,12 @@ Remaining / pending:
   latch recovery cannot be DoSed; expiry+binding still enforced.
 - Stop history is a bounded mutable diagnostic history (64, oldest
   evicted, in-place updates), not an immutable/audit ledger.
-- Independent re-review of round5 fixed source pending.
+- Stop confirmation (R6): records bind carrierId+sessionId and an
+  immutable frozen arm/gripper snapshot (null for no-arm carriers);
+  feedback confirms only against the snapshot in the same session.
+  Motion resume, task reset, and session switch (Reset/Reconnect/
+  carrier switch) supersede unconfirmed records terminally. Every
+  valid explicit Stop creates an independent record; stationary Stop
+  is alreadyStopped / ALREADY_STOPPED. Legacy telemetry `grip` is
+  ignored and stripped on Node+page; canonical `gripper` only.
+- Independent re-review of round6 fixed source pending.

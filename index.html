@@ -531,9 +531,26 @@ ControlCore.prototype._resetTaskStats=function(){
     lastPlacement:null, lastEvent:"任务待开始"};
 };
 ControlCore.prototype.attachWorld=function(world){ this.world=world; };
-ControlCore.prototype._newSession=function(adapter){
+ControlCore.prototype._supersedeStopConfirmations=function(reason){
+  var now=performance.now(), n=0;
+  this.stopHistory.forEach(function(r){
+    if(r.feedbackConfirmedAt===null&&r.supersededAt===null){
+      r.supersededAt=now; r.supersededBy=reason; n++;
+    }
+  });
+  return n;
+};
+ControlCore.prototype._noteMotionResumed=function(action){
+  this._supersedeStopConfirmations("motion-resumed:"+action);
+};
+ControlCore.prototype._newSession=function(adapter,reason){
+  /* R6：会话切换终止旧载体/会话绑定的未确认停止确认，清 ack nonce，
+     新会话样本无法回显旧 nonce。 */
+  reason=reason||"session-ended";
+  this._supersedeStopConfirmations(
+    reason.indexOf("session-ended")===0?reason:"session-ended:"+reason);
   this.sessionId="sess-"+(++this.sessionCounter);
-  if(adapter) adapter.sessionId=this.sessionId;
+  if(adapter){ adapter.sessionId=this.sessionId; adapter.stopAckNonce=null; }
   this.lastSeq=-1; this.lastTelemetryAt=null; this.lastTelemetryReceivedAt=null;
   this.lastTelemetry=null; this.lastTelemetrySampleAgeMs=null;
 };
@@ -575,8 +592,10 @@ ControlCore.prototype.onTelemetry=function(t){
   this.lastTelemetryAt=Math.min(t.at,now);
   this.lastTelemetryReceivedAt=now;
   this.lastTelemetrySampleAgeMs=now-t.at;
+  /* R6：legacy grip 统一忽略，绝不规范化写入 gripper（与 Node 一致）；
+     canonical gripper 字段出现时已严格校验。 */
   var stored={}; for(var k in t) stored[k]=t[k];
-  if(stored.gripper===undefined&&stored.grip!==undefined) stored.gripper=stored.grip;
+  delete stored.grip;
   this.lastTelemetry=stored;
   this._checkActualStop(stored);
   return true;
@@ -658,20 +677,41 @@ ControlCore.prototype._adapterSpeed=function(){
   if(typeof a.actualSpeed==="number") return a.actualSpeed;
   return a.telemetry().actualSpeed;
 };
-ControlCore.prototype._beginStop=function(reason){
-  var now=performance.now(), speed=Math.abs(this._adapterSpeed());
-  var chassisStopped=speed<=0.05, actPending=this._armPending();
-  this.stopHistory.forEach(function(r){
-    if(r.actualStoppedAt===null&&r.supersededAt===null){
-      r.supersededAt=now; r.supersededBy=reason;
-    }
-  });
+ControlCore.prototype._stopPre=function(){
+  var speed=Math.abs(this._adapterSpeed());
+  var initialArmPending=this._armOnlyPending();
+  var initialGripperPending=this._gripperPending();
+  return {initialSpeed:speed,initialArmPending:initialArmPending,
+    initialGripperPending:initialGripperPending,
+    wasMoving:!!(this.cmd.throttle||this.cmd.steer)||speed>0.05||
+      initialArmPending||initialGripperPending};
+};
+ControlCore.prototype._beginStop=function(reason,pre){
+  pre=pre||{};
+  var now=performance.now();
+  var speed=(pre.initialSpeed!==undefined?pre.initialSpeed
+    :Math.abs(this._adapterSpeed()));
+  var initialArmPending=(pre.initialArmPending!==undefined
+    ?pre.initialArmPending:this._armOnlyPending());
+  var initialGripperPending=(pre.initialGripperPending!==undefined
+    ?pre.initialGripperPending:this._gripperPending());
+  var wasMoving=(pre.wasMoving!==undefined?pre.wasMoving
+    :!!(this.cmd.throttle||this.cmd.steer)||speed>0.05||
+      initialArmPending||initialGripperPending);
+  var chassisStopped=speed<=0.05;
+  var actPending=initialArmPending||initialGripperPending;
+  /* 新停止 supersede 仍未确认的旧确认（实际已停诊断完成也不例外） */
+  this._supersedeStopConfirmations(reason);
   var nonce="stop-"+(++this._stopCounter)+"-"+
     ((globalThis.crypto&&crypto.randomUUID)?crypto.randomUUID()
      :Math.random().toString(36).slice(2)+Date.now().toString(36));
+  var a=this.adapter;
   var rec={reason:reason,requestedAt:now,targetZeroAt:null,stopNonce:nonce,
-    initialSpeed:speed,initialArmPending:this._armOnlyPending(),
-    initialGripperPending:this._gripperPending(),
+    carrierId:a?a.id:null,sessionId:this.sessionId,
+    hasArm:!!(a&&a.capabilities&&a.capabilities.arm),
+    alreadyStopped:!wasMoving,
+    initialSpeed:speed,initialArmPending:initialArmPending,
+    initialGripperPending:initialGripperPending,
     chassisActualStoppedAt:chassisStopped?now:null,
     chassisActualStopMs:chassisStopped?0:null,
     chassisStopBasis:chassisStopped?"already-stopped":"pending",
@@ -682,46 +722,77 @@ ControlCore.prototype._beginStop=function(reason){
     telemetrySeqAtRequest:this.lastSeq,
     feedbackConfirmedAt:null,feedbackStopMs:null,feedbackConfirmedSeq:null,
     supersededAt:null,supersededBy:null};
+  /* R6 不可变冻结目标快照：_stopAll 先冻结再 _beginStop，快照即冻结
+     目标；之后改目标（恢复运动）绝不改写本次停止的确认基准。 */
+  Object.defineProperties(rec,{
+    frozenArmTarget:{value:(rec.hasArm&&a&&a.armTarget)?Object.freeze({
+      reach:a.armTarget.reach,height:a.armTarget.height,
+      lateral:a.armTarget.lateral}):null,enumerable:true},
+    frozenGripperTarget:{value:(rec.hasArm&&a&&typeof a.gripperTarget==="number")
+      ?a.gripperTarget:null,enumerable:true}});
   this.stopHistory.push(rec);
   while(this.stopHistory.length>64) this.stopHistory.shift();
   this.stopRecord=rec;
   if(this.adapter) this.adapter.stopAckNonce=nonce;
   this._checkActualStop(null);
+  return rec;
+};
+ControlCore.prototype._actuatorsAtSnapshot=function(r){
+  var a=this.adapter;
+  if(!r.hasArm) return true;
+  if(!a||a.id!==r.carrierId||!r.frozenArmTarget||!a.armActual) return false;
+  var armOk=Math.abs(a.armActual.reach-r.frozenArmTarget.reach)<=0.02&&
+    Math.abs(a.armActual.height-r.frozenArmTarget.height)<=0.02&&
+    Math.abs(a.armActual.lateral-r.frozenArmTarget.lateral)<=0.02;
+  var gripOk=typeof r.frozenGripperTarget==="number"&&
+    typeof a.gripper==="number"&&
+    Math.abs(a.gripper-r.frozenGripperTarget)<=0.02;
+  return armOk&&gripOk;
 };
 ControlCore.prototype._checkActualStop=function(sample){
   var a=this.adapter, now=performance.now(), self=this;
   this.stopHistory.forEach(function(r){
-    if(r.supersededAt!==null&&r.actualStoppedAt!==null) return;
-    if(r.chassisActualStoppedAt===null&&a&&Math.abs(self._adapterSpeed())<=0.05){
+    /* 终局生命周期：恢复运动/会话结束/任务重置后，旧记录不复活 */
+    if(r.supersededBy&&/^(motion-resumed:|session-ended|task-reset)/
+        .test(r.supersededBy)) return;
+    if(r.actualStoppedAt!==null&&r.feedbackConfirmedAt!==null) return;
+    var sameBinding=!!a&&r.carrierId===a.id&&r.sessionId===self.sessionId;
+    if(sameBinding&&r.chassisActualStoppedAt===null&&
+       Math.abs(self._adapterSpeed())<=0.05){
       r.chassisActualStoppedAt=now; r.chassisActualStopMs=now-r.requestedAt;
       r.chassisStopBasis="simulated-actual-speed";
     }
-    if(r.actuatorsActualStoppedAt===null&&!self._armPending()){
-      r.actuatorsActualStoppedAt=now; r.actuatorsActualStopMs=now-r.requestedAt;
+    if(sameBinding&&r.actuatorsActualStoppedAt===null&&
+       self._actuatorsAtSnapshot(r)){
+      r.actuatorsActualStoppedAt=now;
+      r.actuatorsActualStopMs=now-r.requestedAt;
       r.actuatorStopBasis=(sample&&sample.stopAck===r.stopNonce)
         ?"telemetry-feedback":"simulated-instant-freeze";
     }
     if(r.actualStoppedAt===null&&r.chassisActualStoppedAt!==null&&
        r.actuatorsActualStoppedAt!==null){
-      r.actualStoppedAt=Math.max(r.chassisActualStoppedAt,r.actuatorsActualStoppedAt);
+      r.actualStoppedAt=Math.max(r.chassisActualStoppedAt,
+        r.actuatorsActualStoppedAt);
       r.actualStopMs=r.actualStoppedAt-r.requestedAt;
     }
+    /* 确认：因果 nonce + 同载体/会话 + 生命周期未终结 + 实际值对
+       冻结快照（R6），不用可变当前目标；legacy grip 忽略。 */
     if(sample&&r.feedbackConfirmedAt===null&&r.supersededAt===null&&
+       sameBinding&&sample.carrierId===r.carrierId&&
+       sample.sessionId===r.sessionId&&
        sample.stopAck===r.stopNonce&&
        Math.abs(sample.actualSpeed)<=0.05){
-      /* R5：有臂载体无论初始是否静止都验实际反馈（initial*Pending
-         仅诊断）；nonce 样本臂/夹爪偏离或缺失绝不确认。无臂不验。 */
-      var hasArm=!!(a&&a.capabilities&&a.capabilities.arm);
-      var armOk=!hasArm||(sample.armActual&&a.armTarget&&
+      var armOk=!r.hasArm||(r.frozenArmTarget&&sample.armActual&&
         typeof sample.armActual.reach==="number"&&
-        Math.abs(sample.armActual.reach-a.armTarget.reach)<=0.02&&
+        Math.abs(sample.armActual.reach-r.frozenArmTarget.reach)<=0.02&&
         typeof sample.armActual.height==="number"&&
-        Math.abs(sample.armActual.height-a.armTarget.height)<=0.02&&
+        Math.abs(sample.armActual.height-r.frozenArmTarget.height)<=0.02&&
         typeof sample.armActual.lateral==="number"&&
-        Math.abs(sample.armActual.lateral-a.armTarget.lateral)<=0.02);
-      var gv=(sample.gripper!==undefined?sample.gripper:sample.grip);
-      var gripOk=!hasArm||
-        (typeof gv==="number"&&Math.abs(gv-(a.gripperTarget||0))<=0.02);
+        Math.abs(sample.armActual.lateral-r.frozenArmTarget.lateral)<=0.02);
+      var gripOk=!r.hasArm||
+        (typeof r.frozenGripperTarget==="number"&&
+         typeof sample.gripper==="number"&&
+         Math.abs(sample.gripper-r.frozenGripperTarget)<=0.02);
       if(armOk&&gripOk){
         r.feedbackConfirmedAt=now; r.feedbackStopMs=now-r.requestedAt;
         r.feedbackConfirmedSeq=sample.seq;
@@ -731,22 +802,24 @@ ControlCore.prototype._checkActualStop=function(sample){
     }
   });
 };
-ControlCore.prototype._stopAll=function(reason){
-  var wasMoving=!!(this.cmd.throttle||this.cmd.steer)||
-    Math.abs(this._adapterSpeed())>0.05||this._armPending();
-  if(reason&&wasMoving) this._beginStop(reason);
-  this._zeroCmd(); this._freezeActuators();
-  if(reason&&wasMoving&&this.stopRecord&&this.stopRecord.reason===reason&&
-     this.stopRecord.supersededAt===null)
-    this.stopRecord.targetZeroAt=performance.now();
+ControlCore.prototype._stopAll=function(reason,opts){
+  opts=opts||{};
+  var pre=this._stopPre();
+  this._freezeActuators(); /* 先冻结：快照=冻结目标（R6） */
+  var rec=null;
+  if(reason&&(pre.wasMoving||opts.forceRecord))
+    rec=this._beginStop(reason,pre);
+  this._zeroCmd();
+  if(rec&&rec.supersededAt===null) rec.targetZeroAt=performance.now();
   this._checkActualStop(null);
+  return rec;
 };
 ControlCore.prototype.onDisconnect=function(){
   this.connected=false; this._stopAll("disconnect");
   if(this.state==="ACTIVE") this.state="READY";
 };
 ControlCore.prototype.onReconnect=function(){
-  this.connected=true; this._stopAll("reconnect"); this._newSession(this.adapter);
+  this.connected=true; this._stopAll("reconnect"); this._newSession(this.adapter,"session-ended:reconnect");
   if(this.estop) this.state="STOPPED";
   else if(this.fault) this.state="FAULT";
   else if(this.state==="ACTIVE") this.state="READY";
@@ -923,8 +996,11 @@ ControlCore.prototype._dispatchSwitch = function(intent){
       this.emit("sys","Disable → OFFLINE"); return true;
     case "Stop":
       if(s==="ACTIVE" || s==="READY"){
-        this._stopAll("stop"); this.state="READY";
-        this.emit("","Stop → 目标速度归零，保持 READY"); return true;
+        var already=!this._stopPre().wasMoving;
+        this._stopAll("stop",{forceRecord:true}); this.state="READY";
+        this.emit("",already
+          ?"Stop → ALREADY_STOPPED 独立停止记录，保持 READY"
+          :"Stop → 目标速度归零，保持 READY"); return true;
       }
       return this.reject(intent,"非法转换："+s+" 不能 Stop"+(s==="OFFLINE"?"（未启动）":"（锁存保持，先复位）"));
     case "EStop":
@@ -944,7 +1020,7 @@ ControlCore.prototype._dispatchSwitch = function(intent){
       this.adapter.clearFault(); this.adapter.halted=false;
       this.fault=null; this.estop=false; this.resetNonce=null;
       this._stopAll("reset"); this.state="OFFLINE";
-      this._newSession(this.adapter);
+      this._newSession(this.adapter,"session-ended:reset");
       this.emit("sys","复位完成 → OFFLINE（须重新 Enable 才能操作）"); return true;
     case "SetArmPose": {
       if(s!=="READY" && s!=="ACTIVE")
@@ -962,6 +1038,7 @@ ControlCore.prototype._dispatchSwitch = function(intent){
         return this.dispatch(Intent.armTarget(preset));
       }
       this.adapter.setArmPose(intent.pose);
+      this._noteMotionResumed("SetArmPose");
       this.emit("","SetArmPose → "+intent.pose+"（"+cap.actuator+"）"); return true;
     }
     case "SetArmTarget": {
@@ -984,9 +1061,14 @@ ControlCore.prototype._dispatchSwitch = function(intent){
         Math.abs(t.lateral-this.adapter.armActual.lateral));
       this.adapter.armTarget={reach:t.reach,height:t.height,lateral:t.lateral};
       this.armDeadline=performance.now()+dist/1.05*1000+1500;
+      this._noteMotionResumed("SetArmTarget");
       return true;
     }
-    case "Gripper": return this._gripper(intent);
+    case "Gripper": {
+      var gr=this._gripper(intent);
+      if(gr) this._noteMotionResumed("Gripper");
+      return gr;
+    }
     case "ResetTask": {
       if(intent.force) return this.reject(intent,"强制重置必须走 ForceResetTask confirm:true");
       if(s==="STOPPED"||s==="FAULT")
@@ -999,6 +1081,7 @@ ControlCore.prototype._dispatchSwitch = function(intent){
         return this.reject(intent,"机械臂/夹爪运动中，禁止任务重置");
       if(this.adapter && Math.abs(this.adapter.telemetry().actualSpeed)>0.15)
         return this.reject(intent,"载体未停稳，拒绝任务重置");
+      this._supersedeStopConfirmations("task-reset");
       if(this.world) this.world.reset();
       if(this.adapter) this.adapter.resetManipulation();
       this._resetTaskStats();
@@ -1009,6 +1092,7 @@ ControlCore.prototype._dispatchSwitch = function(intent){
       if(s==="STOPPED"||s==="FAULT")
         return this.reject(intent,"锁存状态 "+s+" 禁止强制任务重置：先停稳复位");
       this._stopAll("force-reset");
+      this._supersedeStopConfirmations("task-reset");
       if(this.world) this.world.reset();
       if(this.adapter) this.adapter.resetManipulation();
       this._freezeActuators();
@@ -1027,6 +1111,7 @@ ControlCore.prototype._dispatchSwitch = function(intent){
       this.cmd = {throttle:clamp(intent.throttle,-0.55,1), steer:clamp(intent.steer,-1,1)};
       this.lastMoveAt = performance.now();   // 锚定接收时间，未来 issuedAt 不延长超时
       this.adapter.apply(this.cmd);
+      if(this.cmd.throttle||this.cmd.steer) this._noteMotionResumed("Move");
       this.state = (Math.abs(this.cmd.throttle)>0.02 || Math.abs(this.cmd.steer)>0.02) ? "ACTIVE" : "READY";
       return true;
     }
@@ -1183,10 +1268,10 @@ ControlCore.prototype.switchTo = function(next){
     if(this.state==="ACTIVE") this.state="READY";
     return this.reject(intent,"旧载体 "+old.id+" 未停稳（实际 "+old.telemetry().actualSpeed.toFixed(2)+" m/s），已下发停车，停稳后再切换");
   }
-  if(old){ old.apply({throttle:0,steer:0}); old.cmd={throttle:0,steer:0}; }
+  if(old){ old.apply({throttle:0,steer:0}); old.cmd={throttle:0,steer:0}; old.stopAckNonce=null; }
   this.adapter=next;
   this.cmd={throttle:0,steer:0}; this.lastMoveAt=0;
-  next.safeInitialize(); this._newSession(next); this._freezeActuators();
+  next.safeInitialize(); this._newSession(next,"session-ended:switch"); this._freezeActuators();
   if(next.fault){
     this.fault={code:next.fault,label:"载体自带故障，未清除"};
     this.state="FAULT"; this._mintLatch();

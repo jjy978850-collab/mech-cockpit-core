@@ -891,7 +891,7 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
   ['at age 500',t=>t.at=9500,true],['at age 501',t=>t.at=9499,false],
   ['at future 1000',t=>t.at=11000,true],['at future 1001',t=>t.at=11001,false],
   ['stopAck number',t=>t.stopAck=42,false],['stopAck empty',t=>t.stopAck='',false],
-  ['stopAck ok',t=>t.stopAck='stop-1-x',true],['grip ignored invalid',t=>t.grip='bad',true],
+  ['stopAck ok',t=>t.stopAck='stop-1-x',true],['grip ignored invalid (R6 not normalized)',t=>t.grip='bad',true],
   ['targetSpeed string',t=>t.targetSpeed='0',false],
   ['armActual.reach string',t=>t.armActual.reach='1.2',false],
  ];
@@ -1019,6 +1019,246 @@ for(let i=0;i<10;i++){const r=rig();r.send('Enable');r.send('EStop');r.steps(10)
   rec.initialArmPending===false&&rec.initialGripperPending===false&&
   deviating&&fbDeviating===null&&correct&&rec.feedbackConfirmedAt!==null,
   '','page-extracted');}
+
+// ===== Round6 re-review fixes =====
+// R6-01 stop snapshot + motion-resumed lifecycle (Node arm + gripper)
+{const r=rig();r.send('Enable');
+ r.send('SetArmTarget',{target:{reach:2.3,height:0.45,lateral:0}});
+ r.sim.step(0.05); // arm travelling; no feed, confirmation stays open
+ const armAtStop={...r.sim.armActual};
+ r.send('Stop');const rec=r.core.stopRecord;
+ const snap={...rec.frozenArmTarget},snapGrip=rec.frozenGripperTarget;
+ let immutable=Object.isFrozen(rec.frozenArmTarget);
+ try{rec.frozenArmTarget={reach:9,height:9,lateral:9};}catch(e){}
+ immutable=immutable&&rec.frozenArmTarget.reach===snap.reach;
+ const resumed=r.send('SetArmTarget',{target:{reach:1.5,height:1.9,lateral:0}});
+ const supersededBy=rec.supersededBy;
+ const forgedNew=r.core.onTelemetry(tele(r,r.core.lastSeq+1,
+  {stopAck:rec.stopNonce,armActual:{reach:1.5,height:1.9,lateral:0},
+   gripper:r.sim.gripperTarget}));
+ const fbNew=rec.feedbackConfirmedAt;
+ const forgedSnap=r.core.onTelemetry(tele(r,r.core.lastSeq+1,
+  {stopAck:rec.stopNonce,armActual:{...snap},gripper:snapGrip}));
+ const g=rig();g.send('Enable');g.sim.gripper=0.8;g.sim.gripperTarget=1;
+ g.send('Stop');const grec=g.core.stopRecord;
+ const opened=g.send('Gripper',{action:'open'});
+ const gForged=g.core.onTelemetry(tele(g,g.core.lastSeq+1,
+  {stopAck:grec.stopNonce,armActual:{...grec.frozenArmTarget},gripper:0}));
+ const m=rig();m.send('Enable');m.send('Stop');const mrec=m.core.stopRecord;
+ const moved=m.send('Move',{throttle:0.5,steer:0});
+ const mForged=m.core.onTelemetry(tele(m,m.core.lastSeq+1,
+  {stopAck:mrec.stopNonce,armActual:{...mrec.frozenArmTarget},
+   gripper:mrec.frozenGripperTarget}));
+ const moveOk=moved.ok&&mrec.supersededBy==='motion-resumed:Move'&&
+  mForged&&mrec.feedbackConfirmedAt===null;
+ const t2=rig();t2.send('Enable');t2.send('Stop');const trec=t2.core.stopRecord;
+ t2.sim.armTarget={reach:2,height:1,lateral:0};t2.sim.gripperTarget=1;
+ const tNew=t2.core.onTelemetry(tele(t2,t2.core.lastSeq+1,
+  {stopAck:trec.stopNonce,armActual:{reach:2,height:1,lateral:0},gripper:1}));
+ const tFbNew=trec.feedbackConfirmedAt;
+ const tSnap=t2.core.onTelemetry(tele(t2,t2.core.lastSeq+1,
+  {stopAck:trec.stopNonce,armActual:{...trec.frozenArmTarget},
+   gripper:trec.frozenGripperTarget}));
+ const tamperOk=tNew&&tFbNew===null&&tSnap&&trec.feedbackConfirmedAt!==null;
+ const f=rig();f.send('Enable');f.send('Stop');const frec=f.core.stopRecord;
+ const forced=f.send('ForceResetTask',{confirm:true});
+ const fForged=f.core.onTelemetry(tele(f,f.core.lastSeq+1,
+  {stopAck:frec.stopNonce,armActual:{...frec.frozenArmTarget},
+   gripper:frec.frozenGripperTarget}));
+ const forceOk=forced.ok&&frec.supersededBy==='task-reset'&&fForged&&
+  frec.feedbackConfirmedAt===null;
+ check('R6-01','Node frozen snapshot immutable; resumed arm/gripper/Move supersedes, old nonce vs new/snapshot target never confirms; tampered target confirms only at snapshot; ForceReset terminates',
+  rec.carrierId==='R-02'&&rec.sessionId===r.core.sessionId&&
+  JSON.stringify(snap)===JSON.stringify(armAtStop)&&immutable&&resumed.ok&&
+  supersededBy==='motion-resumed:SetArmTarget'&&forgedNew&&fbNew===null&&
+  forgedSnap&&rec.feedbackConfirmedAt===null&&r.sim.armTarget.reach===1.5&&
+  grec.frozenGripperTarget===0.8&&opened.ok&&g.sim.gripperTarget===0&&
+  grec.supersededBy==='motion-resumed:Gripper'&&gForged&&
+  grec.feedbackConfirmedAt===null&&moveOk&&tamperOk&&forceOk,
+  'snap='+JSON.stringify(snap)+' supersededBy='+supersededBy);}
+{const clock={now:0};const page=loadPageAdapters(clock);
+ const c=new page.ControlCore(()=>{});pageCores.push(c);
+ const b=new page.SixWheelArmAdapter();
+ c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.dispatch(page.Intent.simple('Enable'));
+ c.dispatch(page.Intent.armTarget({reach:2.3,height:0.45,lateral:0}));
+ b.step(0.016,[]);
+ const armAtStop={...b.armActual};
+ c.dispatch(page.Intent.simple('Stop'));const rec=c.stopRecord;
+ const snap={...rec.frozenArmTarget},snapGrip=rec.frozenGripperTarget;
+ let immutable=Object.isFrozen(rec.frozenArmTarget);
+ try{rec.frozenArmTarget={reach:9,height:9,lateral:9};}catch(e){}
+ immutable=immutable&&rec.frozenArmTarget.reach===snap.reach;
+ const resumed=c.dispatch(page.Intent.armTarget({reach:1.5,height:1.9,lateral:0}));
+ const supersededBy=rec.supersededBy;
+ const forgedNew=c.onTelemetry({...b.telemetry(),seq:c.lastSeq+1,at:clock.now,
+  actualSpeed:0,stopAck:rec.stopNonce,
+  armActual:{reach:1.5,height:1.9,lateral:0},gripper:b.gripperTarget});
+ const fbNew=rec.feedbackConfirmedAt;
+ const forgedSnap=c.onTelemetry({...b.telemetry(),seq:c.lastSeq+1,at:clock.now,
+  actualSpeed:0,stopAck:rec.stopNonce,armActual:{...snap},gripper:snapGrip});
+ const c2=new page.ControlCore(()=>{});pageCores.push(c2);
+ const b2=new page.SixWheelArmAdapter();
+ c2.attachWorld(new page.ManipulationWorld());c2.attach(b2);c2.feedTelemetry();
+ c2.dispatch(page.Intent.simple('Enable'));
+ b2.gripper=0.8;b2.gripperTarget=1;
+ c2.dispatch(page.Intent.simple('Stop'));const grec=c2.stopRecord;
+ const opened=c2.dispatch(page.Intent.gripper('open'));
+ const gForged=c2.onTelemetry({...b2.telemetry(),seq:c2.lastSeq+1,at:clock.now,
+  actualSpeed:0,stopAck:grec.stopNonce,
+  armActual:{...grec.frozenArmTarget},gripper:0});
+ check('R6-02','page frozen snapshot immutable; resumed arm/gripper supersedes, old nonce never confirms',
+  rec.carrierId===b.id&&rec.sessionId===c.sessionId&&
+  JSON.stringify(snap)===JSON.stringify(armAtStop)&&immutable&&resumed&&
+  supersededBy==='motion-resumed:SetArmTarget'&&forgedNew&&fbNew===null&&
+  forgedSnap&&rec.feedbackConfirmedAt===null&&b.armTarget.reach===1.5&&
+  grec.frozenGripperTarget===0.8&&opened&&b2.gripperTarget===0&&
+  grec.supersededBy==='motion-resumed:Gripper'&&gForged&&
+  grec.feedbackConfirmedAt===null,
+  'snap='+JSON.stringify(snap)+' supersededBy='+supersededBy,'page-extracted');}
+// R6-03/04 stationary + consecutive Stop: independent records
+{const r=rig();r.send('Enable');
+ const s1=r.send('Stop');const rec1=r.core.stopRecord;
+ const s2=r.send('Stop');const rec2=r.core.stopRecord;
+ const firstSuperseded=rec1.supersededBy;
+ r.feed(); // adapter echoes rec2 nonce at snapshot
+ const s3=r.send('Stop');const rec3=r.core.stopRecord;
+ const n=rig(new SimCarrier('R-01',{arm:false}));n.send('Enable');
+ const ns=n.send('Stop');const nrec=n.core.stopRecord;n.feed();
+ const noArmOk=ns.ok&&nrec.alreadyStopped&&nrec.hasArm===false&&
+  nrec.frozenArmTarget===null&&nrec.frozenGripperTarget===null&&
+  nrec.feedbackConfirmedAt!==null;
+ check('R6-03','Node stationary/consecutive Stop each independent ALREADY_STOPPED record; unconfirmed superseded, confirmed kept; no-arm snapshot null confirms on chassis+nonce',
+  s1.ok&&/ALREADY_STOPPED/.test(s1.detail)&&rec1.alreadyStopped&&
+  rec1.actualStopMs===0&&s2.ok&&rec2!==rec1&&
+  rec2.stopNonce!==rec1.stopNonce&&rec2.alreadyStopped&&
+  firstSuperseded==='stop'&&rec1.feedbackConfirmedAt===null&&
+  rec2.feedbackConfirmedAt!==null&&s3.ok&&rec3!==rec2&&rec3.alreadyStopped&&
+  rec2.supersededAt===null&&r.core.stopHistory.length===3&&noArmOk,
+  'hist='+r.core.stopHistory.length);}
+{const clock={now:0};const page=loadPageAdapters(clock);
+ const c=new page.ControlCore(()=>{});pageCores.push(c);
+ const b=new page.SixWheelArmAdapter();
+ c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.dispatch(page.Intent.simple('Enable'));
+ const s1=c.dispatch(page.Intent.simple('Stop'));const rec1=c.stopRecord;
+ const s2=c.dispatch(page.Intent.simple('Stop'));const rec2=c.stopRecord;
+ const firstSuperseded=rec1.supersededBy;
+ c.feedTelemetry();
+ const s3=c.dispatch(page.Intent.simple('Stop'));const rec3=c.stopRecord;
+ check('R6-04','page stationary/consecutive Stop each independent alreadyStopped record; unconfirmed superseded, confirmed kept',
+  s1&&rec1.alreadyStopped&&rec1.actualStopMs===0&&s2&&rec2!==rec1&&
+  rec2.stopNonce!==rec1.stopNonce&&rec2.alreadyStopped&&
+  firstSuperseded==='stop'&&rec1.feedbackConfirmedAt===null&&
+  rec2.feedbackConfirmedAt!==null&&s3&&rec3!==rec2&&rec3.alreadyStopped&&
+  rec2.supersededAt===null&&c.stopHistory.length===3,
+  'hist='+c.stopHistory.length,'page-extracted');}
+// R6-05 Reset session isolation (Node)
+{const r=rig();r.send('Enable');r.send('Move',{throttle:0.8,steer:0});r.steps(5);
+ r.send('EStop');const rec=r.core.stopRecord;
+ const oldSession=r.core.sessionId,oldNonce=rec.stopNonce;
+ const snap={...rec.frozenArmTarget},snapGrip=rec.frozenGripperTarget;
+ for(let i=0;i<20;i++)r.sim.step(0.05); // decay, no feed: stays unconfirmed
+ const reset=r.send('Reset');
+ const forged=r.core.onTelemetry(tele(r,r.core.lastSeq+1,
+  {stopAck:oldNonce,armActual:{...snap},gripper:snapGrip}));
+ const w=rig();w.send('Enable');w.send('Stop');const wrec=w.core.stopRecord;
+ const wOldSession=w.core.sessionId;
+ const sw=w.core.switchTo(new SimCarrier('R-01',{arm:false}));
+ const wForged=w.core.onTelemetry(P.telemetry(w.core.lastSeq+1,'sim',
+  {x:0,z:0,heading:0},false,{carrierId:'R-01',sessionId:w.core.sessionId,
+   at:w.now,actualSpeed:0,stopAck:wrec.stopNonce,
+   armActual:{...wrec.frozenArmTarget},gripper:wrec.frozenGripperTarget}));
+ const switchOk=sw.ok&&wrec.supersededBy==='session-ended:switch'&&
+  w.core.sessionId!==wOldSession&&wForged&&wrec.feedbackConfirmedAt===null;
+ check('R6-05','Node Reset/switch ends session: old record bound carrier/session, superseded session-ended:reset/switch, nonce cleared, new-session old-nonce sample cannot confirm',
+  rec.carrierId==='R-02'&&rec.sessionId===oldSession&&reset.ok&&
+  r.core.state==='OFFLINE'&&r.core.sessionId!==oldSession&&
+  rec.supersededBy==='session-ended:reset'&&r.sim.stopAckNonce===null&&
+  forged&&rec.feedbackConfirmedAt===null&&switchOk,
+  'oldSession='+oldSession+' newSession='+r.core.sessionId);}
+// R6-06 Reconnect session isolation (page)
+{const clock={now:0};const page=loadPageAdapters(clock);
+ const c=new page.ControlCore(()=>{});pageCores.push(c);
+ const b=new page.SixWheelArmAdapter();
+ c.attachWorld(new page.ManipulationWorld());c.attach(b);c.feedTelemetry();
+ c.dispatch(page.Intent.simple('Enable'));c.dispatch(page.Intent.move(0.8,0));
+ for(let i=0;i<30;i++){clock.now+=16;b.step(0.016,[]);c.feedTelemetry();}
+ c.dispatch(page.Intent.simple('Stop'));const rec1=c.stopRecord;
+ const oldSession=c.sessionId;
+ c.onDisconnect();const rec2=c.stopRecord;
+ for(let i=0;i<100;i++){clock.now+=16;b.step(0.016,[]);}
+ c.onReconnect();
+ const nonceCleared=b.stopAckNonce===null;
+ c.feedTelemetry();
+ const forged2=c.onTelemetry({...b.telemetry(),seq:c.lastSeq+1,at:clock.now,
+  actualSpeed:0,stopAck:rec2.stopNonce,
+  armActual:{...rec2.frozenArmTarget},gripper:rec2.frozenGripperTarget});
+ const forged1=c.onTelemetry({...b.telemetry(),seq:c.lastSeq+1,at:clock.now,
+  actualSpeed:0,stopAck:rec1.stopNonce,
+  armActual:{...rec1.frozenArmTarget},gripper:rec1.frozenGripperTarget});
+ check('R6-06','page Reconnect ends session: disconnect record superseded session-ended:reconnect, nonce cleared, new-session old-nonce samples cannot confirm',
+  rec1.sessionId===oldSession&&rec1.supersededBy==='disconnect'&&
+  rec2.reason==='disconnect'&&rec2.sessionId===oldSession&&
+  rec2.supersededBy==='session-ended:reconnect'&&c.sessionId!==oldSession&&
+  nonceCleared&&forged2&&forged1&&
+  rec1.feedbackConfirmedAt===null&&rec2.feedbackConfirmedAt===null,
+  'oldSession='+oldSession+' newSession='+c.sessionId,'page-extracted');}
+// R6-07 legacy grip unified ignore (differential + confirmation)
+{const clock={now:10000};const page=loadPageAdapters(clock);
+ const base=()=>({kind:'Telemetry',version:3,seq:100,state:'s',
+  pos:{x:0,z:0,heading:0},holding:false,carrierId:'R-02',sessionId:'sess-1',
+  at:10000,actualSpeed:0,targetSpeed:0,gripper:0,
+  armActual:{reach:1.2,height:2.3,lateral:0},stopAck:null});
+ const cases=[
+  ['grip bad + gripper 0',t=>t.grip='bad',true,0],
+  ['grip bad, no gripper',t=>{delete t.gripper;t.grip='bad';},true,undefined],
+  ['grip valid, no gripper',t=>{delete t.gripper;t.grip=0.5;},true,undefined],
+  ['gripper bad + grip 0',t=>{t.gripper='bad';t.grip=0;},false,undefined]];
+ const runNode=m=>{const core=new ControlCore({now:()=>clock.now});
+  const sim=new SimCarrier('R-02');core.attachWorld(new World());core.attach(sim);
+  const t=base();m(t);const ok=core.onTelemetry(t);
+  return{ok,gripper:core.lastTelemetry?core.lastTelemetry.gripper:undefined,
+   grip:core.lastTelemetry?core.lastTelemetry.grip:undefined};};
+ const runPage=m=>{const core=new page.ControlCore(()=>{});
+  const ad=new page.SixWheelArmAdapter();
+  core.attachWorld(new page.ManipulationWorld());core.attach(ad);
+  const t=base();m(t);const ok=core.onTelemetry(t);
+  return{ok,gripper:core.lastTelemetry?core.lastTelemetry.gripper:undefined,
+   grip:core.lastTelemetry?core.lastTelemetry.grip:undefined};};
+ const bad=cases.filter(([,m,exp,expGrip])=>{
+  const n=runNode(m),pg=runPage(m);
+  return n.ok!==exp||pg.ok!==exp||n.gripper!==expGrip||pg.gripper!==expGrip||
+   n.grip!==undefined||pg.grip!==undefined;
+ }).map(([n])=>n);
+ const r=rig();r.send('Enable');r.send('Stop');const rec=r.core.stopRecord;
+ const gripOnly=r.core.onTelemetry(tele(r,r.core.lastSeq+1,
+  {stopAck:rec.stopNonce,armActual:{...rec.frozenArmTarget},
+   grip:rec.frozenGripperTarget}));
+ const fbGripOnly=rec.feedbackConfirmedAt;
+ const gripperOk=r.core.onTelemetry(tele(r,r.core.lastSeq+1,
+  {stopAck:rec.stopNonce,armActual:{...rec.frozenArmTarget},
+   gripper:rec.frozenGripperTarget}));
+ const pclock={now:0};const ppage=loadPageAdapters(pclock);
+ const pc=new ppage.ControlCore(()=>{});pageCores.push(pc);
+ const pb=new ppage.SixWheelArmAdapter();
+ pc.attachWorld(new ppage.ManipulationWorld());pc.attach(pb);pc.feedTelemetry();
+ pc.dispatch(ppage.Intent.simple('Enable'));
+ pc.dispatch(ppage.Intent.simple('Stop'));const prec=pc.stopRecord;
+ const pGripSample={...pb.telemetry(),seq:pc.lastSeq+1,at:pclock.now,
+  actualSpeed:0,stopAck:prec.stopNonce,
+  armActual:{...prec.frozenArmTarget},grip:prec.frozenGripperTarget};
+ delete pGripSample.gripper;
+ const pGripOnly=pc.onTelemetry(pGripSample);
+ const pFbGripOnly=prec.feedbackConfirmedAt;
+ const pGripperOk=pc.onTelemetry({...pb.telemetry(),seq:pc.lastSeq+1,
+  at:pclock.now,actualSpeed:0,stopAck:prec.stopNonce,
+  armActual:{...prec.frozenArmTarget},gripper:prec.frozenGripperTarget});
+ check('R6-07','grip unified ignore Node/page: never normalized into stored gripper, grip-only nonce sample cannot confirm, canonical gripper does; gripper bad rejected both',
+  bad.length===0&&gripOnly&&fbGripOnly===null&&gripperOk&&
+  rec.feedbackConfirmedAt!==null&&pGripOnly&&pFbGripOnly===null&&
+  pGripperOk&&prec.feedbackConfirmedAt!==null,
+  'bad='+JSON.stringify(bad));}
 
 // ===== M10 metrics integrity =====
 const invariantViolations=allCores.concat(pageCores).reduce((a,c)=>a+c.violations,0);

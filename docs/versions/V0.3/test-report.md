@@ -188,3 +188,46 @@ Anomalies retained: first R5 run 3 fails -- R3-DEDUP and R4-REPLAY x2
 used unbound plain Reset, correctly rejected by the new binding;
 test operator helpers updated to issue bound Reset at issue time
 (rig send / local send / page mk / consist step), checks retained.
+
+## Round6 re-review fixes
+Pass: 193 / Fail: 0 (original 186 retained; +7 R6 checks R6-01..R6-07).
+By environment: node 172 pass, page-extracted 21 pass (index.html inline
+core extracted via tests/web-adapter.js; NOT a real-browser run).
+Invariant violations (monitor only, registered Node+page cores): 0.
+- R6-01/02 stop confirmation snapshot + lifecycle (Node + page): each
+  stop record stores carrierId/sessionId/hasArm and an immutable
+  frozenArmTarget (Object.freeze, non-writable property) +
+  frozenGripperTarget snapshot. _stopAll freezes actuators BEFORE
+  _beginStop, so the snapshot is the frozen target, not the pre-stop
+  goal. Feedback confirms only against the snapshot, never the mutable
+  current target. Successful Move/SetArmTarget/SetArmPose/Gripper
+  supersedes unconfirmed records (motion-resumed:<action>); task reset
+  / ForceResetTask supersedes as task-reset. Regression: arm travelling
+  -> Stop -> resume new arm target -> old-nonce sample at new target and
+  at snapshot both fail to confirm; gripper 0.8 frozen -> open -> old
+  nonce at gripper 0 fails; Move resume and ForceReset terminate;
+  tampered current target confirms only at snapshot values.
+- R6-03/04 stationary/consecutive Stop (Node + page): every valid
+  explicit Stop (READY/ACTIVE) creates its own independent record via
+  forceRecord, stationary ones alreadyStopped:true with actualStopMs 0
+  (Node detail ALREADY_STOPPED). Consecutive Stops get distinct
+  records/nonces; the unconfirmed earlier one is superseded by the new
+  stop, a feedback-confirmed one is kept. No-arm carrier snapshot is
+  null/null and confirms on chassis+nonce.
+- R6-05/06 session-bound confirmation (Node Reset/switch, page
+  Reconnect): _newSession supersedes unconfirmed records as
+  session-ended:reset/reconnect/switch and clears adapter
+  stopAckNonce. Confirmation also requires sample carrierId/sessionId
+  === record carrierId/sessionId === current binding. New-session
+  samples echoing an old nonce at snapshot values do not confirm.
+- R6-07 legacy grip unified ignore (Node + page): `grip` is never
+  normalized into `gripper` and is stripped from stored telemetry on
+  both sides; canonical `gripper` strictly validated if present
+  (gripper:"bad" rejected both, even with grip:0). Differential:
+  grip:"bad"+gripper:0 accepted with stored gripper 0 / grip undefined;
+  grip bad/valid without gripper accepted with gripper undefined.
+  Grip-only nonce sample at snapshot does not confirm either side;
+  canonical gripper sample does. Original R4 differential expectation
+  relabelled "grip ignored invalid (R6 not normalized)", still accepted.
+Anomalies retained: no R6 test failures on first full run (193/0);
+prior-round failure records above unchanged.
