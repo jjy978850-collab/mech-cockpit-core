@@ -1,0 +1,14 @@
+{
+    "name": "MechCockpit.Adapter",
+    "rootNamespace": "MechCockpit.Adapter",
+    "references": [ "MechCockpit.Protocol" ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": true
+}
