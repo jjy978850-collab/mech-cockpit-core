@@ -695,12 +695,18 @@ ControlCore.prototype._pluginCtx=function(entry,intent,kind){
         token.safetyStopped=true;
         return {ok:true,code:0,detail:"stopped"};
       }); },
+    /* opts.supersedeStopReason 与复位单次原子提交（与 Node 同步）：
+       全部检查通过、复位成功后才作废旧停止确认；复位被拒时
+       未确认停止记录保留，仍可接收后续反馈。 */
     requestActuatorReset:function(opts){
       return core._pluginEffect(token,"reset",function(){
         opts=opts||{};
         var a=core.adapter;
         if(typeof opts!=="object"||Array.isArray(opts)||
-           (opts.freeze!==undefined&&typeof opts.freeze!=="boolean"))
+           (opts.freeze!==undefined&&typeof opts.freeze!=="boolean")||
+           (opts.supersedeStopReason!==undefined&&
+            (typeof opts.supersedeStopReason!=="string"||
+             !opts.supersedeStopReason)))
           return {ok:false,code:1011,reason:"reset opts invalid"};
         if(!a) return {ok:false,code:1003,reason:"no carrier attached"};
         var busy=!!a.holding||core._armPending()||
@@ -715,6 +721,8 @@ ControlCore.prototype._pluginCtx=function(entry,intent,kind){
         if(typeof a.resetActuators==="function") a.resetActuators();
         if(opts.freeze) core._freezeActuators();
         else{ core.armDeadline=0; core.gripperDeadline=0; }
+        if(opts.supersedeStopReason)
+          core._supersedeStopConfirmations(opts.supersedeStopReason);
         return {ok:true,code:0,detail:"actuators reset"};
       }); },
     supersedeStopConfirmations:function(reason){
@@ -2002,10 +2010,10 @@ function createTransportTaskPlugin(opts){
             return ctx.reject(1004,"机械臂/夹爪运动中，禁止任务重置");
           if(snap.carrier&&Math.abs(snap.carrier.actualSpeed)>0.15)
             return ctx.reject(1004,"载体未停稳，拒绝任务重置");
-          /* 核心请求全部成功后才提交世界/任务重置（与 Node 同步）。 */
-          var sup=ctx.supersedeStopConfirmations("plugin-reset");
-          if(!sup.ok) return sup;
-          var rst=ctx.requestActuatorReset();
+          /* 复位与作废旧停止确认核心单次原子提交（与 Node 同步）：
+             复位被拒时未确认停止记录仍可接收后续反馈。 */
+          var rst=ctx.requestActuatorReset(
+            {supersedeStopReason:"plugin-reset"});
           if(!rst.ok) return {ok:false,code:rst.code,
             reason:(rst.reason||"actuator reset rejected")+
             "; world/task unchanged"};
@@ -2024,7 +2032,8 @@ function createTransportTaskPlugin(opts){
           if(snap.state==="STOPPED"||snap.state==="FAULT")
             return ctx.reject(1005,"锁存状态 "+snap.state+" 禁止强制任务重置：先停稳复位");
           /* 多步失败状态明确（与 Node 同步）：停止失败不提交；
-             停止成功但复位被拒时载体已停/冻结，世界任务不重置。 */
+             停止成功但复位被拒时载体已停/冻结，世界任务不重置；
+             强制安全停止（含作废旧停止确认）不回滚。 */
           var stop=ctx.requestSafetyStop("force-reset");
           if(!stop.ok) return stop;
           var rst2=ctx.requestActuatorReset({freeze:true});

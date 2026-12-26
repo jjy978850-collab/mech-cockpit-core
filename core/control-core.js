@@ -257,10 +257,16 @@ class ControlCore{
    // 执行器复位经核心裁决：普通复位要求未持有/执行器静止/停稳；
    // 冻结复位（强制路径）若仍持有/运动/未停稳，必须先在本调用
    // 内经安全停止。锁存/断连/租约变更一律拒绝（统一裁决点）。
+   // opts.supersedeStopReason 与复位同属一次原子提交：全部检查
+   // 通过、复位执行成功后才作废旧停止确认；复位被拒时未确认
+   // 停止记录原样保留，仍可接收后续反馈（不得先作废再复位）。
    requestActuatorReset(opts={}){return core._pluginEffect(token,'reset',()=>{
     const a=core.adapter;
     if(!opts||typeof opts!=='object'||Array.isArray(opts)||
-       (opts.freeze!==undefined&&typeof opts.freeze!=='boolean'))
+       (opts.freeze!==undefined&&typeof opts.freeze!=='boolean')||
+       (opts.supersedeStopReason!==undefined&&
+        (typeof opts.supersedeStopReason!=='string'||
+         !opts.supersedeStopReason)))
      return{ok:false,code:ERR.INVALID,reason:'reset opts invalid'};
     if(!a)return{ok:false,code:ERR.UNSUPPORTED,reason:'no carrier attached'};
     const busy=!!a.holding||core.armPending()||
@@ -274,6 +280,8 @@ class ControlCore{
     if(typeof a.resetActuators==='function')a.resetActuators();
     if(opts.freeze)core.freezeActuators();
     else{core.armDeadline=0;core.gripperDeadline=0;}
+    if(opts.supersedeStopReason)
+     core._supersedeStopConfirmations(opts.supersedeStopReason);
     return{ok:true,code:0,detail:'actuators reset'};});},
    supersedeStopConfirmations(reason){
     return core._pluginEffect(token,'supersede',()=>{

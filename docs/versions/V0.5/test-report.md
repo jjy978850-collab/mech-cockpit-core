@@ -73,3 +73,21 @@
 - 失败记录（保留）：新增 FIX07–09 首跑 263 pass / 6 fail
   （Node/HTML 均把核心拒绝转成成功并提交业务状态）；改为核心
   请求先行、业务后提交后全绿，断言未削弱。
+
+## 复验修复 FIX10（普通复位失败不作废停止确认）
+- `node tests/run.js`：271 pass / 0 fail（269 回归保留 + FIX10
+  Node/HTML 各 1 项共 2），不变量违规 0；页面内联脚本随抽取
+  集成测试执行通过。
+- 根因：普通 ResetTask 先 `supersedeStopConfirmations` 再
+  `requestActuatorReset`，复位被拒时未确认停止记录已被作废，
+  后续反馈无法确认。
+- 修复：核心 `requestActuatorReset({supersedeStopReason})` 单次
+  原子提交——参数/载体/忙碌等全部检查通过、执行器复位成功后
+  才作废旧停止确认；Node 核心、transport-task 插件与页面内联
+  镜像同步。FIX08 的独立 supersede 注入子项随之更新为原子
+  语义断言（无独立 supersede 步骤，注入不阻断复位提交）。
+- FIX10 两端：未确认停止记录 → 普通复位被拒（核心边界注入
+  1099）→ 记录 supersededAt 仍为 null → 后续遥测反馈确认成功；
+  复位成功时记录才以 `plugin-reset` 作废。强制复位单独处理：
+  安全停止成功、复位被拒时停止不回滚（旧记录已作废、指令
+  归零、READY），世界/任务不重置。

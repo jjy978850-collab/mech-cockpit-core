@@ -2516,11 +2516,15 @@ for(const pageMode of[false,true]){
  const r=setup();r.failKind('reset');
  const res=r.send('ResetTask');
  const resetClean=!res.ok&&res.code===1099&&unchanged(r);
+ // FIX10 原子化后无独立 supersede 步骤：注入 supersede 拒绝不应
+ // 阻断复位，复位与作废停止确认在核心单次提交内完成。
  const s=setup();s.failKind('supersede');
  const sup=s.send('ResetTask');
- const supClean=!sup.ok&&sup.code===1099&&unchanged(s);
+ const supClean=sup.ok&&s.world.cube.x===0&&s.world.cube.z===3&&
+  !s.world.cube.falling&&s.task.graspAttempts===0&&
+  s.adapter.armTarget.reach===1.2&&s.adapter.gripperTarget===0;
  check('V5-FIX08','normal reset rejection commits no world/task/actuator reset '+(pageMode?'page':'node'),
-  resetClean&&supClean,'reset='+res.code+' supersede='+sup.code,
+  resetClean&&supClean,'reset='+res.code+' atomicReset='+sup.code,
   pageMode?'page-extracted':'node');}
 // FIX09 强制复位中途失败：不报成功，业务不变，安全停止状态明确
 for(const pageMode of[false,true]){
@@ -2544,6 +2548,46 @@ for(const pageMode of[false,true]){
   b.r.adapter.armTarget.reach===b.r.adapter.armActual.reach;
  check('V5-FIX09','force reset mid-failure: no success, business intact, stopped state explicit '+(pageMode?'page':'node'),
   stopClean&&resetClean,'stop='+stopFail.code+' reset='+resetFail.code,
+  pageMode?'page-extracted':'node');}
+
+// FIX10 普通复位失败不作废停止确认：未确认记录仍可接收后续
+// 反馈；复位成功才作废。强制复位安全停止单独处理，不回滚停止。
+for(const pageMode of[false,true]){
+ const stopped=()=>{const r=businessRig(pageMode);r.place();
+  const stop=r.send('Stop');
+  const rec=r.core.stopHistory[r.core.stopHistory.length-1];
+  return{r,stop,rec};};
+ // 复位被拒（核心边界注入）：记录未 supersede，后续反馈可确认
+ const a=stopped();
+ const pending=a.stop.ok&&a.rec&&a.rec.feedbackConfirmedAt===null&&
+  a.rec.supersededAt===null;
+ a.r.failKind('reset');
+ const fail=a.r.send('ResetTask');
+ const intact=!fail.ok&&fail.code===1099&&a.rec.supersededAt===null&&
+  a.rec.feedbackConfirmedAt===null;
+ a.r.feed();
+ const confirmed=a.rec.feedbackConfirmedAt!==null&&
+  a.rec.supersededAt===null;
+ // 复位成功：同一原子提交内才作废未确认记录
+ const b=stopped();const ok=b.r.send('ResetTask');
+ const supersededOnCommit=b.stop.ok&&ok.ok&&
+  b.rec.supersededAt!==null&&b.rec.supersededBy==='plugin-reset'&&
+  b.rec.feedbackConfirmedAt===null;
+ // 强制路径：安全停止成功、复位被拒，停止不回滚（旧记录已
+ // 作废、载体已停），世界/任务不重置
+ const c=businessRig(pageMode);c.place();
+ c.send('Stop');
+ const crec=c.core.stopHistory[c.core.stopHistory.length-1];
+ c.core.state='ACTIVE';c.core.cmd={throttle:0.5,steer:0};
+ c.adapter.apply(c.core.cmd);c.failKind('reset');
+ const forceFail=c.send('ForceResetTask',{confirm:true});
+ const forceKept=!forceFail.ok&&forceFail.code===1099&&
+  crec.supersededAt!==null&&c.core.cmd.throttle===0&&
+  c.core.state==='READY'&&c.task.forcedResets===0;
+ check('V5-FIX10','failed normal reset keeps stop confirmation confirmable; force stop not rolled back '+(pageMode?'page':'node'),
+  pending&&intact&&confirmed&&supersededOnCommit&&forceKept,
+  'pending='+pending+' intact='+intact+' confirmed='+confirmed+
+  ' supersededOnCommit='+supersededOnCommit+' forceKept='+forceKept,
   pageMode?'page-extracted':'node');}
 
 // ===== M10 metrics integrity =====
